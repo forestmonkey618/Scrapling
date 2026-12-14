@@ -863,7 +863,7 @@ MALFORMED_NEXT_HREFS = [
 
 _BODY_PAGE = "<html><head></head><body>{links}</body></html>"
 _HEAD_PAGE = "<html><head>{links}</head><body></body></html>"
-# ``aria-labelledby`` is resolved against the document's top-level elements, so <body> carries the label id.
+# <body> carries the label id: the text of the page, which starts with "Next page", labels the links referring to it.
 _LABELLED_PAGE = '<html><head></head><body id="next-label">Next page {links}</body></html>'
 
 _REL_NEXT_LINK = '<a rel="next" href="{href}">go</a>'
@@ -1160,7 +1160,7 @@ class TestNextPageUrlInvalidAriaLabelledby:
         response = self._make_response(_LABELLED_PAGE.format(links=self._labelled_link(invalid_id)))
         parsed_id = str(response.css("a")[0].attrib["aria-labelledby"])
         with pytest.raises(ValueError):
-            response.xpath("*[@id=$ref_id]", ref_id=parsed_id)
+            response.xpath("//@id[.=$ref_id]/..", ref_id=parsed_id)
 
     # --- Valid references are unchanged ---
 
@@ -1258,3 +1258,290 @@ class TestNextPageUrlInvalidAriaLabelledby:
         assert self._detect(*links, self._labelled_link("next-label", "/list?page=2")) == (
             "https://example.com/list?page=2"
         )
+
+
+class TestNextPageUrlNestedAriaLabelledby:
+    """Response.next_page_url() resolves aria-labelledby IDs to elements anywhere in the document.
+
+    The IDs used to resolve only to <head> and <body>, the direct children of the root element.
+    """
+
+    _make_response = staticmethod(TestNextPageUrl._make_response)
+    # An ID that lxml refuses to look up: the fixture of TestNextPageUrlInvalidAriaLabelledby
+    invalid_id = TestNextPageUrlInvalidAriaLabelledby.invalid_id
+
+    _NEXT_LABEL = '<span id="next-label">Next page</span>'
+
+    @staticmethod
+    def _link(ids: str = "next-label", href: str = "/list?page=2") -> str:
+        # The link text is not a next-page keyword, so the link can only be found through its label
+        return f'<a aria-labelledby="{ids}" href="{href}">go</a>'
+
+    @classmethod
+    def _detect(cls, *body: str, url: str = _PLAIN_URL):
+        return cls._make_response(_BODY_PAGE.format(links="".join(body)), url=url).next_page_url()
+
+    @classmethod
+    def _label_text(cls, ids: str, *body: str) -> str:
+        """The text that an ``aria-labelledby`` value resolves to on a page with the given body."""
+        return cls._make_response(_BODY_PAGE.format(links="".join(body)))._resolve_aria_labelledby(ids)
+
+    @pytest.fixture
+    def lookups(self, monkeypatch):
+        """The XPath lookups that responses make with variables, as (expression, variables) pairs.
+
+        Looking up a label ID is the only such lookup that next_page_url() makes.
+        """
+        made = []
+        xpath = Response.xpath
+
+        def recording_xpath(response, selector, *args, **variables):
+            if variables:
+                made.append((selector, variables))
+            return xpath(response, selector, *args, **variables)
+
+        monkeypatch.setattr(Response, "xpath", recording_xpath)
+        return made
+
+    @staticmethod
+    def _looked_up_ids(lookups) -> list:
+        return [value for _, variables in lookups for value in variables.values()]
+
+    # --- Labels anywhere in the document ---
+
+    def test_label_in_a_nested_span_resolves(self):
+        result = self._detect(self._NEXT_LABEL, self._link())
+        assert result == "https://example.com/list?page=2"
+        assert type(result) is str
+        # <area> elements are handled like <a> elements
+        area = '<map><area aria-labelledby="next-label" href="/list?page=3"></map>'
+        assert self._detect(self._NEXT_LABEL, area) == "https://example.com/list?page=3"
+        # The label is the text of the whole element, child elements included
+        assert self._detect('<p id="next-label"><b>Next</b> <i>page</i></p>', self._link()) == (
+            "https://example.com/list?page=2"
+        )
+        # A response body without <html> and <body> tags
+        fragment = self._make_response(self._NEXT_LABEL + self._link(), url=_PLAIN_URL)
+        assert fragment.next_page_url() == "https://example.com/list?page=2"
+
+    @pytest.mark.parametrize("depth", [1, 2, 5, 25])
+    def test_label_nested_several_levels_deep_resolves(self, depth):
+        label = "<div>" * depth + self._NEXT_LABEL + "</div>" * depth
+        link = "<nav><ul><li>" + self._link() + "</li></ul></nav>"
+        assert self._detect(label, link) == "https://example.com/list?page=2"
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param('<span id="next-label">Next page</span>{link}', id="before-the-link"),
+            pytest.param('{link}<p><span id="next-label">Next page</span></p>', id="after-the-link"),
+            pytest.param(
+                '<header><h2 id="next-label">Next page</h2></header><main><nav>{link}</nav></main>',
+                id="in-another-branch",
+            ),
+        ],
+    )
+    def test_label_outside_the_link_resolves(self, body):
+        assert self._detect(body.format(link=self._link())) == "https://example.com/list?page=2"
+
+    def test_label_inside_the_link_resolves(self):
+        # The text of these links does not start with a next-page keyword, so only the label can match
+        label = '<span id="next-label">next page</span>'
+        link = f'<a aria-labelledby="next-label" href="/list?page=2">Go to the {label}</a>'
+        assert self._detect(link) == "https://example.com/list?page=2"
+        # A link can also name itself
+        itself = '<a id="next-label" aria-labelledby="next-label" href="/list?page=3">Go to the next page</a>'
+        assert self._detect(itself) == "https://example.com/list?page=3"
+
+    def test_label_outside_the_body_resolves(self):
+        link = self._link()
+        in_the_head = f'<html><head><title id="next-label">Next page</title></head><body>{link}</body></html>'
+        assert self._make_response(in_the_head, url=_PLAIN_URL).next_page_url() == "https://example.com/list?page=2"
+        # The root element is part of the document too
+        on_the_root = f'<html id="next-label"><head><title>Next page</title></head><body>{link}</body></html>'
+        assert self._make_response(on_the_root, url=_PLAIN_URL).next_page_url() == "https://example.com/list?page=2"
+
+    # --- Several IDs ---
+
+    def test_multiple_ids_resolve_in_attribute_order(self):
+        labels = '<p><span id="first">one</span> <span id="second">two</span> <span id="third">three</span></p>'
+        # The texts are joined in the order of the IDs in the attribute, not in document order
+        assert self._label_text("third first second", labels) == "three one two"
+        # An ID that is listed twice is used twice, as before
+        assert self._label_text("second first second", labels) == "two one two"
+        go_to = '<span id="go-label">Go to the</span>'
+        for ids in ("go-label next-label", "next-label go-label"):
+            assert self._detect(go_to, self._NEXT_LABEL, self._link(ids)) == "https://example.com/list?page=2"
+
+    def test_missing_ids_beside_a_valid_nested_id_are_ignored(self):
+        for ids in ("missing next-label", "next-label missing", "missing next-label other"):
+            assert self._detect(self._NEXT_LABEL, self._link(ids)) == "https://example.com/list?page=2"
+        assert self._label_text("missing next-label other", self._NEXT_LABEL) == "Next page"
+        assert self._detect(self._NEXT_LABEL, self._link("missing other")) is None
+        # IDs are compared exactly
+        assert self._detect(self._NEXT_LABEL, self._link("NEXT-LABEL")) is None
+
+    def test_invalid_ids_beside_a_valid_nested_id_are_ignored(self, invalid_id):
+        for ids in (f"{invalid_id} next-label", f"next-label {invalid_id}"):
+            assert self._detect(self._NEXT_LABEL, self._link(ids)) == "https://example.com/list?page=2"
+
+    def test_invalid_id_is_still_ignored_beside_nested_labels(self, invalid_id):
+        # The ID is not looked up without the character that makes it invalid
+        assert self._detect(self._NEXT_LABEL, self._link(invalid_id)) is None
+        # It cannot be looked up at all, so it does not even find an element that carries the same ID
+        assert self._detect(f'<span id="{invalid_id}">Next page</span>', self._link(invalid_id)) is None
+
+    @pytest.mark.parametrize(
+        "label_id",
+        [
+            pytest.param("next'label", id="apostrophe"),
+            pytest.param("']|//*|//*['", id="union-with-every-element"),
+            pytest.param("x'or'1'='1", id="always-true-condition"),
+            pytest.param("$ref_id", id="variable-reference"),
+            pytest.param("*", id="wildcard"),
+            pytest.param("next-label]", id="closing-bracket"),
+        ],
+    )
+    def test_id_made_of_xpath_syntax_is_looked_up_as_plain_text(self, label_id):
+        # The ID finds the element that carries it ...
+        assert self._detect(f'<span id="{label_id}">Next page</span>', self._link(label_id)) == (
+            "https://example.com/list?page=2"
+        )
+        # ... and no other element
+        assert self._detect(self._NEXT_LABEL, '<p id="other">Next page</p>', self._link(label_id)) is None
+
+    # --- Behaviour that is unchanged ---
+
+    def test_labels_on_head_and_body_still_resolve(self):
+        on_body = _LABELLED_PAGE.format(links=self._link())
+        assert self._make_response(on_body, url=_PLAIN_URL).next_page_url() == "https://example.com/list?page=2"
+        on_head = '<html><head id="next-label"><title>Next page</title></head><body>' + self._link() + "</body></html>"
+        assert self._make_response(on_head, url=_PLAIN_URL).next_page_url() == "https://example.com/list?page=2"
+
+    def test_aria_label_still_takes_precedence_over_a_nested_label(self):
+        # aria-label is used when present, whatever the element named by aria-labelledby says
+        def link(label: str, ids: str) -> str:
+            return f'<a aria-label="{label}" aria-labelledby="{ids}" href="/list?page=4">go</a>'
+
+        labels = self._NEXT_LABEL + '<span id="menu-label">Menu</span>'
+        assert self._detect(labels, link("Menu", "next-label")) is None
+        assert self._detect(labels, link("Next page", "menu-label")) == "https://example.com/list?page=4"
+        # An empty aria-label is no label, so aria-labelledby is used, as before
+        assert self._detect(labels, link("", "next-label")) == "https://example.com/list?page=4"
+        assert self._detect(labels, link("", "menu-label")) is None
+
+    def test_signal_precedence_is_unchanged_for_a_nested_label(self):
+        labelled = self._NEXT_LABEL + self._link(href="/list?page=3")
+        # rel="next" outranks a label
+        assert self._detect(labelled, _REL_NEXT_LINK.format(href="/list?page=5")) == "https://example.com/list?page=5"
+        # A label outranks link text, wherever the two links are in the document
+        text = _TEXT_LINK.format(href="/list?page=4")
+        assert self._detect(text, labelled) == "https://example.com/list?page=3"
+        assert self._detect(labelled, text) == "https://example.com/list?page=3"
+        # A label outranks numbered pagination
+        numbered = '<a href="/list?page=7">more</a>'
+        assert self._detect(numbered, labelled, url=_NUMBERED_URL) == "https://example.com/list?page=3"
+
+    def test_first_labelled_link_in_document_order_wins(self):
+        links = (self._link(href="/list?page=3"), self._link(href="/list?page=4"))
+        assert self._detect(self._NEXT_LABEL, *links) == "https://example.com/list?page=3"
+        # ... wherever the label is
+        assert self._detect(*links, self._NEXT_LABEL) == "https://example.com/list?page=3"
+        # aria-label and aria-labelledby are one signal: neither outranks the other
+        aria_label = _ARIA_LABEL_LINK.format(href="/list?page=5")
+        assert self._detect(self._NEXT_LABEL, links[0], aria_label) == "https://example.com/list?page=3"
+        assert self._detect(self._NEXT_LABEL, aria_label, links[0]) == "https://example.com/list?page=5"
+
+    def test_url_rules_still_apply_to_a_link_with_a_nested_label(self):
+        rejected_hrefs = (
+            "https://other.example/list?page=2",  # cross-origin
+            "http://example.com/list?page=2",  # other scheme, so another origin
+            "https://example.com:8443/list?page=2",  # other port, so another origin
+            "/list",  # the page itself
+            "/list?page=2#top",  # URL with a fragment
+            "javascript:void(0)",  # not HTTP(S)
+        )
+        links = [self._link(href=href) for href in rejected_hrefs]
+        assert self._detect(self._NEXT_LABEL, *links) is None
+        assert self._detect(self._NEXT_LABEL, *links, self._link()) == "https://example.com/list?page=2"
+
+    @pytest.mark.parametrize("href", MALFORMED_NEXT_HREFS)
+    def test_malformed_url_on_a_link_with_a_nested_label_is_skipped(self, href):
+        malformed = self._link(href=href)
+        assert self._detect(self._NEXT_LABEL, malformed) is None
+        following = self._link(href="/list?page=3")
+        assert self._detect(self._NEXT_LABEL, malformed, following) == "https://example.com/list?page=3"
+
+    # --- Duplicate IDs: the first element in document order that has text is used ---
+
+    def test_duplicate_id_resolves_to_the_first_element_in_document_order(self):
+        previous, following = '<span id="dup">Previous page</span>', '<span id="dup">Next page</span>'
+        assert self._label_text("dup", previous, following) == "Previous page"
+        assert self._label_text("dup", following, previous) == "Next page"
+        assert self._detect(previous, following, self._link("dup")) is None
+        assert self._detect(following, previous, self._link("dup")) == "https://example.com/list?page=2"
+        # Only the position in the document counts, not how deeply an element is nested
+        deep = "<div><div><div>" + following + "</div></div></div>"
+        assert self._label_text("dup", deep, previous) == "Next page"
+        assert self._label_text("dup", previous, deep) == "Previous page"
+
+    def test_duplicate_id_without_text_is_passed_over(self):
+        for empty in ('<span id="dup"></span>', '<span id="dup"> </span>'):
+            body = (empty, '<span id="dup">Next page</span>', '<span id="dup">Previous page</span>')
+            assert self._label_text("dup", *body) == "Next page"
+            assert self._detect(*body, self._link("dup")) == "https://example.com/list?page=2"
+
+    def test_duplicate_id_rule_is_the_one_already_used_for_head_and_body(self):
+        # <head> and <body> were the only elements that could share an ID that resolved
+        page = '<html><head id="dup">{title}</head><body id="dup">Next page {link}</body></html>'
+        with_title = page.format(title="<title>Previous page</title>", link=self._link("dup"))
+        assert self._make_response(with_title, url=_PLAIN_URL).next_page_url() is None
+        without_title = page.format(title="", link=self._link("dup"))
+        assert self._make_response(without_title, url=_PLAIN_URL).next_page_url() == "https://example.com/list?page=2"
+
+    # --- An ID is looked up once, however many links refer to it ---
+
+    def test_label_shared_by_several_links_resolves_for_each_of_them(self):
+        rejected = self._link(href="https://other.example/list?page=2")
+        assert self._detect(self._NEXT_LABEL, rejected, self._link()) == "https://example.com/list?page=2"
+        # ... also when the links combine the ID with other IDs
+        first = self._link("missing next-label", "https://other.example/list?page=2")
+        second = self._link("next-label missing", "/list?page=3")
+        assert self._detect(self._NEXT_LABEL, first, second) == "https://example.com/list?page=3"
+        # An ID that resolves to no text does so for every link
+        assert self._detect('<span id="empty"></span>', self._link("empty", "/a"), self._link("empty", "/b")) is None
+        assert self._detect(self._link("missing", "/a"), self._link("missing", "/b")) is None
+
+    def test_id_is_looked_up_once_for_all_the_links_that_refer_to_it(self, lookups):
+        rejected = [self._link(href=f"https://other.example/list?page={number}") for number in (2, 3, 4)]
+        assert self._detect(self._NEXT_LABEL, *rejected, self._link()) == "https://example.com/list?page=2"
+        assert self._looked_up_ids(lookups) == ["next-label"]
+
+    def test_each_id_is_looked_up_once_per_call(self, lookups, invalid_id):
+        links = (
+            self._link("missing next-label", "https://other.example/list?page=2"),
+            self._link(f"next-label missing {invalid_id} other next-label", "https://other.example/list?page=3"),
+            self._link(f"other {invalid_id}", "/list?page=4"),
+        )
+        response = self._make_response(_BODY_PAGE.format(links=self._NEXT_LABEL + "".join(links)), url=_PLAIN_URL)
+        parsed_invalid_id = str(response.css("a")[1].attrib["aria-labelledby"]).split()[2]
+        ids = ["missing", "next-label", parsed_invalid_id, "other"]
+        assert response.next_page_url() is None
+        assert self._looked_up_ids(lookups) == ids
+        # The IDs reach the lookup as XPath variables: they are never written into the expression
+        assert all(str(value) not in expression for expression, variables in lookups for value in variables.values())
+        # Nothing is kept on the response: the next call looks the IDs up again
+        assert response.next_page_url() is None
+        assert self._looked_up_ids(lookups) == ids + ids
+
+    def test_labels_are_resolved_separately_for_each_response(self):
+        def response(label: str) -> Response:
+            body = f'<span id="next-label">{label}</span>' + self._link()
+            return self._make_response(_BODY_PAGE.format(links=body), url=_PLAIN_URL)
+
+        next_page, previous_page = response("Next page"), response("Previous page")
+        assert next_page.next_page_url() == "https://example.com/list?page=2"
+        assert previous_page.next_page_url() is None
+        # Asking again gives the same answers
+        assert next_page.next_page_url() == "https://example.com/list?page=2"
+        assert previous_page.next_page_url() is None

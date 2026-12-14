@@ -288,6 +288,9 @@ class Response(Selector):
         ID reference whose referenced element's text content is resolved and used as
         the label (per the ARIA spec).
         """
+        # Looking up an ID searches the whole document, so the text found for an ID is kept and each ID is
+        # looked up only once, however many links refer to it.
+        label_texts: dict[str, str] = {}
         for element in self.css("a[aria-label], a[aria-labelledby], area[aria-label], area[aria-labelledby]"):
             aria_label = element.attrib.get("aria-label")
             if aria_label:
@@ -296,7 +299,7 @@ class Response(Selector):
                 labelledby = element.attrib.get("aria-labelledby")
                 if not labelledby:
                     continue
-                label_text = self._resolve_aria_labelledby(labelledby)
+                label_text = self._resolve_aria_labelledby(labelledby, label_texts)
             if not label_text:
                 continue
             label_lower = label_text.lower()
@@ -305,21 +308,36 @@ class Response(Selector):
                 if href:
                     yield str(href)
 
-    def _resolve_aria_labelledby(self, label_id_ref: str) -> str:
+    def _resolve_aria_labelledby(self, label_id_ref: str, label_texts: Optional[dict[str, str]] = None) -> str:
         """Resolve aria-labelledby ID reference(s) to concatenated element text.
 
         ``aria-labelledby`` contains space-separated element IDs. Each referenced
-        element's text content is looked up and joined with spaces. An ID that cannot
-        be looked up is ignored, like an ID that matches no element.
+        element is looked up in the whole document, and the text content of the
+        elements is joined with spaces in the order of the IDs. When several elements
+        carry the same ID, the first one in document order that has text is used. An ID
+        that cannot be looked up is ignored, like an ID that matches no element.
+
+        :param label_id_ref: The value of the ``aria-labelledby`` attribute.
+        :param label_texts: The text found so far for each ID. IDs in it are not looked
+            up again, and the IDs looked up here are added to it.
         """
+        if label_texts is None:
+            label_texts = {}
         parts: list[str] = []
         for ref_id in str(label_id_ref).split():
             ref_id = ref_id.strip()
             if not ref_id:
                 continue
-            # Use XPath variable binding to avoid CSS injection in the ID reference.
+            if ref_id in label_texts:
+                if label_texts[ref_id]:
+                    parts.append(label_texts[ref_id])
+                continue
+            label_texts[ref_id] = ""
+            # The ID is bound as an XPath variable, never written into the expression. The expression
+            # finds the same elements as ``//*[@id=$ref_id]`` (every element in the document with that
+            # ID, in document order); starting from the ``id`` attributes is faster on large documents.
             try:
-                ref_elements = self.xpath("*[@id=$ref_id]", ref_id=ref_id)
+                ref_elements = self.xpath("//@id[.=$ref_id]/..", ref_id=ref_id)
             except ValueError:
                 # lxml refuses a variable value that is not XML compatible (e.g. one holding a
                 # control character), so such an ID cannot be looked up; it is ignored.
@@ -327,6 +345,7 @@ class Response(Selector):
             for ref_element in ref_elements:
                 text = str(ref_element.get_all_text(strip=True))
                 if text:
+                    label_texts[ref_id] = text
                     parts.append(text)
                     break
         return " ".join(parts)
