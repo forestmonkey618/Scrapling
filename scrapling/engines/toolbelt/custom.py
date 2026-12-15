@@ -30,23 +30,12 @@ if TYPE_CHECKING:
 _NON_INHERITABLE_KWARGS = frozenset({"method", "data", "json", "params", "files", "multipart"})
 
 # Signals used by Response.next_page_url(), checked in strict precedence order.
-# Priority 1 (rel="next") is handled by attribute inspection; priority 2 (accessibility
-# labels) uses the label rule below; the set below is used for priority 3 (link text).
-_NEXT_PAGE_TEXT_SIGNALS = frozenset(
-    {
-        "next",
-        "›",
-        ">",
-        "»",
-        "next page",
-        "older",
-        "newer",
-    }
-)
+# Priority 1 (rel="next") is handled by attribute inspection; priorities 2 (accessibility
+# labels) and 3 (link text) use the label rule below.
 
-# The names of a next-page control that Response.next_page_url() accepts as an accessibility label. A label
-# has to be one of them as a whole (see ``_is_next_page_label``): a label that merely contains one of the words,
-# like the product title "Next Generation Toothbrush", is not the name of a pagination control.
+# The names of a next-page control that Response.next_page_url() accepts as an accessibility label or as the text
+# of a link. A label has to be one of them as a whole (see ``_is_next_page_label``): a label that merely contains
+# one of the words, like the product title "Next Generation Toothbrush", is not the name of a pagination control.
 _NEXT_PAGE_LABEL_PHRASES = frozenset(
     {
         "next",
@@ -78,10 +67,10 @@ _LETTER_OR_DIGIT = re.compile(r"[^\W_]")
 def _is_next_page_label(label: str) -> bool:
     """Tell whether a label is, as a whole, the name of a next-page control.
 
-    Letter case and the amount of whitespace are ignored, and so are the characters around the label that
-    are neither letters nor digits, like the arrow in "Next »". What remains has to be exactly one of
-    ``_NEXT_PAGE_LABEL_PHRASES``. A label without any letter or digit has to be one of
-    ``_NEXT_PAGE_LABEL_ARROWS``.
+    The label is an accessibility label or the text of a link. Letter case and the amount of whitespace are
+    ignored, and so are the characters around the label that are neither letters nor digits, like the arrow in
+    "Next »". What remains has to be exactly one of ``_NEXT_PAGE_LABEL_PHRASES``. A label without any letter or
+    digit has to be one of ``_NEXT_PAGE_LABEL_ARROWS``.
     """
     label = label.lower()
     first = _LETTER_OR_DIGIT.search(label)
@@ -332,20 +321,19 @@ class Response(Selector):
            and case-insensitive (e.g. ``rel="NEXT"``, ``rel="next archive"``).
         2. Accessibility labels (``aria-label`` / ``aria-labelledby``) that are the name
            of a next-page control (see below).
-        3. Link text matching a next-page keyword ("Next", "›", ">", "»", "next page",
-           "older", "newer").
+        3. Link text that is the name of a next-page control.
         4. Numbered pagination URLs whose page number exceeds the current page's number.
 
         Within each priority level, the first candidate in document order wins.
         Candidates whose URL cannot be parsed are skipped.
 
-        An accessibility label is the name of a next-page control when the whole label
-        is "next", "next page", "go to next page", "go to the next page", "older" or
-        "newer" (each of the last two optionally followed by "posts" or "entries"), or
-        one of the arrows "›", "»" and ">" on its own. Letter case, extra whitespace,
-        and punctuation or symbols around the label (as in "Next »") are ignored. A
-        label that only contains one of these words, such as the product title "Next
-        Generation Toothbrush", is not a match.
+        An accessibility label or a link text is the name of a next-page control when
+        the whole of it is "next", "next page", "go to next page", "go to the next
+        page", "older" or "newer" (each of the last two optionally followed by "posts"
+        or "entries"), or one of the arrows "›", "»" and ">" on its own. Letter case,
+        extra whitespace, and punctuation or symbols around it (as in "Next »") are
+        ignored. A label or text that only contains one of these words, such as the
+        product title "Next Generation Toothbrush", is not a match.
 
         The method only *detects* — it does not navigate, issue network requests, or
         modify crawler state. Use :meth:`follow` to navigate to the returned URL.
@@ -435,13 +423,14 @@ class Response(Selector):
         return " ".join(text for text in texts if text)
 
     def _iter_text_candidates(self):
-        """Yield href URLs from <a> elements whose text matches a next-page keyword.
-        Priority 3 signal."""
+        """Yield href URLs from <a> elements whose text is a next-page label.
+        Priority 3 signal.
+
+        The text of the link is held to the same rule as an accessibility label,
+        ``_is_next_page_label``.
+        """
         for element in self.css("a"):
-            text = str(element.get_all_text(strip=True)).lower()
-            if not text:
-                continue
-            if any(text == signal or text.startswith(signal + " ") for signal in _NEXT_PAGE_TEXT_SIGNALS):
+            if _is_next_page_label(str(element.get_all_text(strip=True))):
                 href = element.attrib.get("href")
                 if href:
                     yield str(href)

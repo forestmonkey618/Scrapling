@@ -1448,13 +1448,15 @@ class TestNextPageUrlNestedAriaLabelledby:
         assert self._detect(body.format(link=self._link())) == "https://example.com/list?page=2"
 
     def test_label_inside_the_link_resolves(self):
-        # The text of these links does not start with a next-page keyword, so only the label can match
+        # The text of this link is no next-page text as a whole, so only the label can match
         label = '<span id="next-label">next page</span>'
-        link = f'<a aria-labelledby="next-label" href="/list?page=2">Go to the {label}</a>'
+        link = f'<a aria-labelledby="next-label" href="/list?page=2">More results: {label}</a>'
         assert self._detect(link) == "https://example.com/list?page=2"
-        # A link can also name itself
+        # A link can also name itself. Its label is then its own text, which marks it for the link-text signal too.
+        # A link marked by its text alone comes first, so the second link is returned only if its label is used
+        text_link = _TEXT_LINK.format(href="/list?page=9")
         itself = '<a id="next-label" aria-labelledby="next-label" href="/list?page=3">Go to the next page</a>'
-        assert self._detect(itself) == "https://example.com/list?page=3"
+        assert self._detect(text_link, itself) == "https://example.com/list?page=3"
 
     def test_label_outside_the_body_resolves(self):
         link = self._link()
@@ -1810,7 +1812,7 @@ GRID_TITLES = [
     pytest.param("Kids > Shoes", id="greater-than-in-the-middle"),
     pytest.param("Sofa › Bed", id="arrow-in-the-middle"),
 ]
-# These titles start with a keyword or an arrow.
+# These titles start with a keyword or an arrow, which made the product link match as link text.
 GRID_TITLES_STARTING_WITH_A_KEYWORD = [
     pytest.param("Next Generation Toothbrush", id="next-generation"),
     pytest.param("Newer Model Smartphone", id="newer-model"),
@@ -2033,20 +2035,178 @@ class TestNextPageUrlLabelAccuracy:
         assert result == _GRID_NEXT_PAGE
         assert type(result) is str
 
-    # The titles that start with a keyword are left out of the next two tests: the link-text signal takes the text
-    # of such a product link for a next-page keyword, with or without a label on the link.
-
     @pytest.mark.parametrize("attribute", LABEL_ATTRIBUTES)
     @pytest.mark.parametrize("pagination,url", GRID_PAGINATION_BY_TEXT_OR_NUMBER)
-    @pytest.mark.parametrize("title", GRID_TITLES)
+    @pytest.mark.parametrize("title", GRID_TITLES + GRID_TITLES_STARTING_WITH_A_KEYWORD)
     def test_lower_priority_next_page_link_after_a_product_grid_is_returned(self, attribute, pagination, url, title):
         assert self._detect(self._grid(attribute, title), pagination, url=url) == _GRID_NEXT_PAGE
 
     @pytest.mark.parametrize("attribute", LABEL_ATTRIBUTES)
-    @pytest.mark.parametrize("title", GRID_TITLES)
+    @pytest.mark.parametrize("title", GRID_TITLES + GRID_TITLES_STARTING_WITH_A_KEYWORD)
     def test_product_grid_without_a_next_page_link_has_no_next_page(self, attribute, title):
         assert self._detect(self._grid(attribute, title), url=_GRID_URL) is None
         # ... on any page of the collection
         assert self._detect(self._grid(attribute, title), url=_GRID_URL + "?page=3") is None
         earlier_pages = '<nav><a href="/collections/all?page=1">1</a><a href="/collections/all?page=2">2</a></nav>'
         assert self._detect(self._grid(attribute, title), earlier_pages, url=_GRID_URL + "?page=3") is None
+
+
+# Link texts that start with a next-page keyword or arrow and go on with other words. They used to match, as link
+# text only had to start with a keyword.
+LINK_TEXTS_STARTING_WITH_A_KEYWORD = [
+    "Next chapter",
+    "Next article",
+    "Next post",
+    "Next 10",
+    "Next 25 results",
+    "Next results",
+    "Next page of results",
+    "Older stories",
+    "Older comments",
+    "Newer comments",
+    "› Read more",
+    "» Garden Furniture Set",
+]
+# Other link texts that are not the name of a next-page control
+OTHER_LINK_TEXTS = ["Next: Installation", "More", "Load more", "Page 2", "2", "Previous"]
+
+# Next-page texts with markup in them. The text nodes of a link are joined with line breaks, which the rule takes
+# for whitespace between the words, so the text may be spread over several elements.
+LINK_TEXTS_WITH_MARKUP = [
+    pytest.param('Next<span class="visually-hidden"> page</span>', id="hidden-second-word"),
+    pytest.param('<span class="visually-hidden">Go to the</span> next page', id="hidden-first-words"),
+    pytest.param("<span>Next</span> <span>page</span>", id="one-element-per-word"),
+    pytest.param('Next <span aria-hidden="true">»</span>', id="arrow-in-an-element"),
+    pytest.param('<span aria-hidden="true">←</span> Older posts', id="arrow-in-an-element-first"),
+    pytest.param("<b>Older</b> <i>entries</i> →", id="words-and-arrow-apart"),
+    pytest.param("<span><b>Next</b></span>", id="nested-elements"),
+    pytest.param('Next page<svg viewBox="0 0 8 8"><path d="M0 0l4 4-4 4"/></svg>', id="icon"),
+    pytest.param("Next<script>track()</script><style>a{}</style>", id="script-and-style"),
+]
+
+
+class TestNextPageUrlLinkTextAccuracy:
+    """Response.next_page_url() holds the text of a link to the rule for accessibility labels.
+
+    Link text used to match when it was a next-page keyword or started with one, so a product link with the text
+    "Next Generation Toothbrush" was returned as the next page, with or without accessibility labels on the page.
+    """
+
+    _make_response = staticmethod(TestNextPageUrl._make_response)
+
+    @staticmethod
+    def _link(content: str, href: str = "/list?page=2") -> str:
+        return f'<a href="{href}">{content}</a>'
+
+    @classmethod
+    def _detect(cls, *body: str, url: str = _PLAIN_URL):
+        return cls._make_response(_BODY_PAGE.format(links="".join(body)), url=url).next_page_url()
+
+    # --- A text matches when it would match as a label ---
+
+    @pytest.mark.parametrize("text", NEXT_PAGE_LABELS)
+    def test_next_page_text_is_detected(self, text):
+        result = self._detect(self._link(escape(text)))
+        assert result == "https://example.com/list?page=2"
+        assert type(result) is str
+
+    @pytest.mark.parametrize("text", OTHER_LABELS)
+    def test_other_text_is_not_detected(self, text):
+        assert self._detect(self._link(escape(text))) is None
+
+    @pytest.mark.parametrize("text", LINK_TEXTS_STARTING_WITH_A_KEYWORD)
+    def test_text_that_starts_with_a_keyword_is_not_detected(self, text):
+        assert self._detect(self._link(escape(text))) is None
+
+    @pytest.mark.parametrize("text", OTHER_LINK_TEXTS)
+    def test_unrelated_text_is_not_detected(self, text):
+        assert self._detect(self._link(escape(text))) is None
+
+    @pytest.mark.parametrize("content", LINK_TEXTS_WITH_MARKUP)
+    def test_next_page_text_with_markup_is_detected(self, content):
+        assert self._detect(self._link(content)) == "https://example.com/list?page=2"
+
+    # --- Content titles ---
+
+    @pytest.mark.parametrize("title", CONTENT_TITLES)
+    def test_content_title_is_not_next_page_text(self, title):
+        assert self._detect(self._link(escape(title), "/products/1")) is None
+
+    @pytest.mark.parametrize("title", CONTENT_TITLES)
+    def test_next_page_link_after_a_content_title_is_returned(self, title):
+        product = self._link(escape(title), "/products/1")
+        # ... whichever signal marks the link to the next page
+        assert self._detect(product, self._link("Next")) == "https://example.com/list?page=2"
+        assert self._detect(product, _REL_NEXT_LINK.format(href="/list?page=2")) == "https://example.com/list?page=2"
+        assert self._detect(product, _ARIA_LABEL_LINK.format(href="/list?page=2")) == "https://example.com/list?page=2"
+        numbered = self._link("2")
+        assert self._detect(product, numbered, url=_NUMBERED_URL) == "https://example.com/list?page=2"
+
+    # --- Signal precedence and URL rules are unchanged ---
+
+    def test_signal_precedence_is_unchanged(self):
+        product = self._link("Next Generation Toothbrush", "/products/1")
+        text = self._link("Next", "/list?page=3")
+        # rel="next" and a label outrank link text, wherever the links are in the document
+        rel_next = _REL_NEXT_LINK.format(href="/list?page=5")
+        assert self._detect(product, text, rel_next) == "https://example.com/list?page=5"
+        labelled = _ARIA_LABEL_LINK.format(href="/list?page=4")
+        assert self._detect(product, text, labelled) == "https://example.com/list?page=4"
+        # Link text outranks numbered pagination
+        numbered = self._link("7", "/list?page=7")
+        assert self._detect(numbered, product, text, url=_NUMBERED_URL) == "https://example.com/list?page=3"
+        # The first next-page text in document order wins
+        assert self._detect(product, text, self._link("Next page", "/list?page=4")) == "https://example.com/list?page=3"
+
+    def test_link_with_other_text_still_matches_lower_priority_signals(self):
+        # Only the text is no next-page text: the URL of the link is still considered
+        product = self._link("Next Generation Toothbrush", "/list?page=2")
+        assert self._detect(product) is None
+        assert self._detect(product, url=_NUMBERED_URL) == "https://example.com/list?page=2"
+
+    def test_url_rules_still_apply_to_a_link_with_next_page_text(self):
+        rejected_hrefs = (
+            "https://other.example/list?page=2",  # cross-origin
+            "http://example.com/list?page=2",  # other scheme, so another origin
+            "https://example.com:8443/list?page=2",  # other port, so another origin
+            "/list",  # the page itself
+            "#next",  # fragment only
+            "/list?page=2#top",  # URL with a fragment
+            "javascript:void(0)",  # not HTTP(S)
+            "http://[::1/list?page=2",  # URL that cannot be parsed
+        )
+        links = [self._link("Next page", href) for href in rejected_hrefs]
+        assert self._detect(*links) is None
+        assert self._detect(*links, self._link("Next page")) == "https://example.com/list?page=2"
+        # Next-page text on a link without href is not a candidate
+        assert self._detect("<a>Next page</a>") is None
+
+    # --- Product grids without accessibility labels ---
+
+    @staticmethod
+    def _grid(title: str) -> str:
+        """A grid of 24 products whose links carry no label. The seventh product has the given title."""
+        cards = []
+        for number in range(1, 25):
+            name = escape(title if number == 7 else f"Cotton T-Shirt No. {number}")
+            cards.append(f'<li><h3><a href="/products/item-{number}">{name}</a></h3></li>')
+        return '<ul class="product-grid">' + "".join(cards) + "</ul>"
+
+    @pytest.mark.parametrize("pagination", GRID_PAGINATION_BY_LABEL_OR_REL)
+    @pytest.mark.parametrize("title", GRID_TITLES + GRID_TITLES_STARTING_WITH_A_KEYWORD)
+    def test_next_page_link_after_a_product_grid_is_returned(self, pagination, title):
+        assert self._detect(self._grid(title), pagination, url=_GRID_URL) == _GRID_NEXT_PAGE
+
+    @pytest.mark.parametrize("pagination,url", GRID_PAGINATION_BY_TEXT_OR_NUMBER)
+    @pytest.mark.parametrize("title", GRID_TITLES + GRID_TITLES_STARTING_WITH_A_KEYWORD)
+    def test_lower_priority_next_page_link_after_a_product_grid_is_returned(self, pagination, url, title):
+        # With a title that starts with a keyword, this is the page for which the product was returned
+        assert self._detect(self._grid(title), pagination, url=url) == _GRID_NEXT_PAGE
+
+    @pytest.mark.parametrize("title", GRID_TITLES + GRID_TITLES_STARTING_WITH_A_KEYWORD)
+    def test_product_grid_without_a_next_page_link_has_no_next_page(self, title):
+        assert self._detect(self._grid(title), url=_GRID_URL) is None
+        # ... on any page of the collection
+        assert self._detect(self._grid(title), url=_GRID_URL + "?page=3") is None
+        earlier_pages = '<nav><a href="/collections/all?page=1">1</a><a href="/collections/all?page=2">2</a></nav>'
+        assert self._detect(self._grid(title), earlier_pages, url=_GRID_URL + "?page=3") is None
