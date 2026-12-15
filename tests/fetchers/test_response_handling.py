@@ -3,8 +3,10 @@ from html import escape
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from lxml import etree
 
 from scrapling.parser import Selector
+from scrapling.engines.toolbelt import custom
 from scrapling.engines._browsers._base import AsyncSession, SyncSession
 from scrapling.engines.toolbelt.convertor import ResponseFactory, Response
 
@@ -1114,10 +1116,11 @@ class TestNextPageUrlOversizedPageNumbers:
             assert self._make_response(html, url=page_url.format(n=1)).next_page_url() == href
 
 
-# ``aria-labelledby`` IDs that lxml refuses to look up: it raises ``ValueError`` for an XPath string holding a
-# control character (other than tab, LF and CR), U+FFFE or U+FFFF. Each entry is the ID as written in the markup,
-# raw or as a character reference, and the ID the HTML parser makes of it. Every ID is the label ID used by the
-# tests below (``next-label``) plus one such character, so it would resolve if the character were merely dropped.
+# ``aria-labelledby`` IDs that are not XML compatible: they hold a control character (other than tab, LF and CR),
+# U+FFFE or U+FFFF. lxml raises ``ValueError`` for such a string in XPath, where the IDs used to be looked up.
+# Each entry is the ID as written in the markup, raw or as a character reference, and the ID the HTML parser makes
+# of it. Every ID is the label ID used by the tests below (``next-label``) plus one such character, so it would
+# resolve if the character were merely dropped.
 INVALID_LABEL_IDS = [
     pytest.param(("next-label\x01", "next-label\x01"), id="control-char-raw"),
     pytest.param(("next-label&#1;", "next-label\x01"), id="control-char-reference"),
@@ -1129,17 +1132,32 @@ INVALID_LABEL_IDS = [
     pytest.param(("next-label&#xFFFF;", "next-label\uffff"), id="U+FFFF-reference"),
 ]
 
+# Every character that XML does not allow and that can be part of an ID: the control characters that are not
+# whitespace, which separates the IDs of an ``aria-labelledby`` attribute, and U+FFFE and U+FFFF. U+0000 is left
+# out, as the HTML parser never keeps it.
+XML_INCOMPATIBLE_ID_CHARACTERS = [chr(code) for code in (*range(0x01, 0x09), *range(0x0E, 0x1C), 0xFFFE, 0xFFFF)]
+# Characters next to those, which XML allows
+XML_COMPATIBLE_ID_CHARACTERS = ["\x7f", "\x80", "\x9f", "\ufdd0", "\ufffd", "\U00010000", "\U0001fffe", "\U0010ffff"]
+
+
+def _code_point(character: str) -> str:
+    return f"U+{ord(character):04X}"
+
 
 class TestNextPageUrlInvalidAriaLabelledby:
-    """Response.next_page_url() ignores aria-labelledby IDs that lxml cannot look up instead of raising."""
+    """Response.next_page_url() ignores aria-labelledby IDs that are not XML compatible.
+
+    lxml cannot look such an ID up. That made next_page_url() raise while IDs were looked up with XPath, and it is
+    why such an ID is ignored. The IDs are now found in an index of the document, and are ignored all the same.
+    """
 
     _make_response = staticmethod(TestNextPageUrl._make_response)
 
     @pytest.fixture(params=INVALID_LABEL_IDS)
     def invalid_id(self, request):
-        """An ID that lxml refuses to look up, as written in the markup.
+        """An ID that is not XML compatible, as written in the markup.
 
-        The test is skipped where the HTML parser does not keep the character, as the ID then never reaches lxml.
+        The test is skipped where the HTML parser does not keep the character, as the ID is then another ID.
         """
         markup, parsed = request.param
         response = self._make_response(_BODY_PAGE.format(links=f'<a aria-labelledby="{markup}">go</a>'))
@@ -1157,12 +1175,67 @@ class TestNextPageUrlInvalidAriaLabelledby:
         # <span id="next-label">Next page</span> is the only label on the page
         return cls._make_response(_LABELLED_PAGE.format(links="".join(links)), url=url).next_page_url()
 
-    def test_looking_up_the_invalid_id_raises(self, invalid_id):
-        # Precondition of the tests below: this is the lookup that next_page_url() makes for the ID
+    def test_lxml_refuses_to_look_up_the_invalid_id(self, invalid_id):
+        # What makes the ID invalid: lxml raises for it in XPath, where IDs used to be looked up ...
         response = self._make_response(_LABELLED_PAGE.format(links=self._labelled_link(invalid_id)))
         parsed_id = str(response.css("a")[0].attrib["aria-labelledby"])
         with pytest.raises(ValueError):
-            response.xpath("//@id[.=$ref_id]/..", ref_id=parsed_id)
+            response.xpath("//*[@id=$ref_id]", ref_id=parsed_id)
+        # ... and the rule that replaced the lookup rejects it
+        assert custom._XML_INCOMPATIBLE_CHARACTER.search(parsed_id)
+
+    # --- The IDs that are ignored are the IDs that lxml refuses ---
+
+    def test_ignored_ids_are_the_ids_that_lxml_refuses(self):
+        # An ID used to be ignored when lxml refused it as the value of an XPath variable. The rule that replaced
+        # the lookup has to draw the same line for every character
+        document, as_variable = etree.fromstring("<a/>"), etree.XPath("$value")
+
+        def refused_by_lxml(value: str) -> bool:
+            try:
+                as_variable(document, value=value)
+            except ValueError:
+                return True
+            return False
+
+        assert refused_by_lxml("next-label\x01") and not refused_by_lxml("next-label")
+        # Every code point up to U+FFFF, and the first and the last ones of some planes above
+        code_points = itertools.chain(range(0x10000), (0x10000, 0x1FFFE, 0x1FFFF, 0x20000, 0x10FFFE, 0x10FFFF))
+        disagreements = [
+            f"U+{code_point:04X}"
+            for code_point in code_points
+            if refused_by_lxml(f"id{chr(code_point)}")
+            != bool(custom._XML_INCOMPATIBLE_CHARACTER.search(f"id{chr(code_point)}"))
+        ]
+        assert disagreements == []
+
+    @classmethod
+    def _response_with_label_id(cls, label_id: str) -> Response:
+        """A page whose "Next page" label carries the given ID, and whose link refers to that ID.
+
+        The test is skipped where the HTML parser does not keep the ID as it is.
+        """
+        label = f'<span id="{label_id}">Next page</span>'
+        response = cls._make_response(_BODY_PAGE.format(links=label + cls._labelled_link(label_id)), url=_PLAIN_URL)
+        if not response.css("a")[0].attrib["aria-labelledby"] == response.css("span")[0].attrib["id"] == label_id:
+            pytest.skip("this HTML parser does not keep the character")
+        return response
+
+    @pytest.mark.parametrize("character", XML_INCOMPATIBLE_ID_CHARACTERS, ids=_code_point)
+    def test_id_with_a_character_that_xml_does_not_allow_is_ignored(self, character):
+        # ... wherever the character is in the ID
+        for label_id in (f"next-label{character}", f"{character}next-label", f"next{character}label", character):
+            # An element carries the very ID that the link refers to, and the ID still resolves to nothing
+            response = self._response_with_label_id(label_id)
+            assert response._resolve_aria_labelledby(label_id) == ""
+            assert response.next_page_url() is None
+
+    @pytest.mark.parametrize("character", XML_COMPATIBLE_ID_CHARACTERS, ids=_code_point)
+    def test_id_with_an_unusual_character_that_xml_allows_still_resolves(self, character):
+        for label_id in (f"next-label{character}", f"{character}next-label", f"next{character}label", character):
+            response = self._response_with_label_id(label_id)
+            assert response._resolve_aria_labelledby(label_id) == "Next page"
+            assert response.next_page_url() == "https://example.com/list?page=2"
 
     # --- Valid references are unchanged ---
 
@@ -1289,25 +1362,53 @@ class TestNextPageUrlNestedAriaLabelledby:
         return cls._make_response(_BODY_PAGE.format(links="".join(body)))._resolve_aria_labelledby(ids)
 
     @pytest.fixture
-    def lookups(self, monkeypatch):
-        """The XPath lookups that responses make with variables, as (expression, variables) pairs.
+    def searches(self, monkeypatch):
+        """The searches that are made in a document, as (XPath expression, variables) pairs.
 
-        Looking up a label ID is the only such lookup that next_page_url() makes.
+        Every search is recorded: Selector.css() translates its selector and calls Selector.xpath().
         """
         made = []
-        xpath = Response.xpath
+        xpath = Selector.xpath
 
-        def recording_xpath(response, selector, *args, **variables):
-            if variables:
-                made.append((selector, variables))
-            return xpath(response, selector, *args, **variables)
+        def recording_xpath(selector, expression, *args, **variables):
+            made.append((expression, variables))
+            return xpath(selector, expression, *args, **variables)
 
-        monkeypatch.setattr(Response, "xpath", recording_xpath)
+        monkeypatch.setattr(Selector, "xpath", recording_xpath)
         return made
 
+    @classmethod
+    def _searches_of(cls, searches, *body: str) -> list:
+        """The searches that one next_page_url() call makes on a page with the given body."""
+        response = cls._make_response(_BODY_PAGE.format(links="".join(body)), url=_PLAIN_URL)
+        del searches[:]
+        response.next_page_url()
+        return list(searches)
+
+    @pytest.fixture
+    def extracted(self, monkeypatch):
+        """The IDs of the elements whose text is extracted, in the order of extraction."""
+        ids = []
+        get_all_text = Selector.get_all_text
+
+        def recording_get_all_text(selector, *args, **kwargs):
+            element_id = selector.attrib.get("id")
+            if element_id is not None:
+                ids.append(str(element_id))
+            return get_all_text(selector, *args, **kwargs)
+
+        monkeypatch.setattr(Selector, "get_all_text", recording_get_all_text)
+        return ids
+
     @staticmethod
-    def _looked_up_ids(lookups) -> list:
-        return [value for _, variables in lookups for value in variables.values()]
+    def _links_with_labels_of_their_own(count: int) -> str:
+        """As many links, each referring to a label of its own and to an ID of its own that no element carries."""
+        labels = "".join(f'<span id="label-{number}">Label {number}</span>' for number in range(count))
+        links = "".join(
+            f'<a aria-labelledby="label-{number} missing-{number}" href="/item/{number}">go</a>'
+            for number in range(count)
+        )
+        return labels + links
 
     # --- Labels anywhere in the document ---
 
@@ -1513,7 +1614,7 @@ class TestNextPageUrlNestedAriaLabelledby:
         without_title = page.format(title="", link=link)
         assert self._make_response(without_title, url=_PLAIN_URL).next_page_url() == "https://example.com/list?page=2"
 
-    # --- An ID is looked up once, however many links refer to it ---
+    # --- A label is read once, however many links refer to it ---
 
     def test_label_shared_by_several_links_resolves_for_each_of_them(self):
         rejected = self._link(href="https://other.example/list?page=2")
@@ -1526,27 +1627,74 @@ class TestNextPageUrlNestedAriaLabelledby:
         assert self._detect('<span id="empty"></span>', self._link("empty", "/a"), self._link("empty", "/b")) is None
         assert self._detect(self._link("missing", "/a"), self._link("missing", "/b")) is None
 
-    def test_id_is_looked_up_once_for_all_the_links_that_refer_to_it(self, lookups):
-        rejected = [self._link(href=f"https://other.example/list?page={number}") for number in (2, 3, 4)]
-        assert self._detect(self._NEXT_LABEL, *rejected, self._link()) == "https://example.com/list?page=2"
-        assert self._looked_up_ids(lookups) == ["next-label"]
+    def test_label_is_read_once_for_all_the_links_that_refer_to_it(self, extracted):
+        labels = self._NEXT_LABEL + '<span id="menu-label">Menu</span><span id="unused-label">Unused</span>'
+        links = [self._link(href=f"https://other.example/list?page={number}") for number in (2, 3, 4)]
+        links += [self._link("menu-label", "/menu"), self._link("menu-label", "/menu/2")]
+        links += [self._link("missing next-label")]
+        response = self._make_response(_BODY_PAGE.format(links=labels + "".join(links)), url=_PLAIN_URL)
+        assert response.next_page_url() == "https://example.com/list?page=2"
+        # Each label was read once, for the first link that refers to it. The label that no link refers to was not
+        # read at all
+        assert extracted == ["next-label", "menu-label"]
+        # Nothing is kept on the response: the next call reads the labels again
+        assert response.next_page_url() == "https://example.com/list?page=2"
+        assert extracted == ["next-label", "menu-label"] * 2
 
-    def test_each_id_is_looked_up_once_per_call(self, lookups, invalid_id):
-        links = (
-            self._link("missing next-label", "https://other.example/list?page=2"),
-            self._link(f"next-label missing {invalid_id} other next-label", "https://other.example/list?page=3"),
-            self._link(f"other {invalid_id}", "/list?page=4"),
-        )
-        response = self._make_response(_BODY_PAGE.format(links=self._NEXT_LABEL + "".join(links)), url=_PLAIN_URL)
-        parsed_invalid_id = str(response.css("a")[1].attrib["aria-labelledby"]).split()[2]
-        ids = ["missing", "next-label", parsed_invalid_id, "other"]
-        assert response.next_page_url() is None
-        assert self._looked_up_ids(lookups) == ids
-        # The IDs reach the lookup as XPath variables: they are never written into the expression
-        assert all(str(value) not in expression for expression, variables in lookups for value in variables.values())
-        # Nothing is kept on the response: the next call looks the IDs up again
-        assert response.next_page_url() is None
-        assert self._looked_up_ids(lookups) == ids + ids
+    def test_elements_sharing_an_id_are_read_up_to_the_first_one_with_text(self, extracted):
+        labels = '<span id="dup"></span><span id="dup">Next page</span><span id="dup">Previous page</span>'
+        links = self._link("dup", "https://other.example/list?page=2") + self._link("dup")
+        assert self._detect(labels, links) == "https://example.com/list?page=2"
+        assert extracted == ["dup", "dup"]
+
+    # --- The document is searched for its IDs once, however many IDs the links refer to ---
+
+    @pytest.mark.parametrize("count", [2, 25, 400])
+    def test_number_of_searches_does_not_depend_on_the_number_of_ids(self, searches, count):
+        for_one_link = self._searches_of(searches, self._links_with_labels_of_their_own(1))
+        assert self._searches_of(searches, self._links_with_labels_of_their_own(count)) == for_one_link
+        # Resolving IDs takes one search more than a page without them: the pass that collects the IDs
+        without_ids = self._searches_of(searches, '<a aria-label="Label" href="/item/0">go</a>')
+        assert len(for_one_link) == len(without_ids) + 1
+        assert [search for search in for_one_link if search in without_ids] == without_ids
+
+    def test_ids_are_not_part_of_any_search(self, searches):
+        # No ID is written into an expression or bound to one as a variable
+        links = self._links_with_labels_of_their_own(3) + self._link("$ref_id ']|//*|//*[' x'or'1'='1")
+        made = self._searches_of(searches, links)
+        assert made and all(variables == {} for _, variables in made)
+        for part_of_an_id in ("label-", "missing-", "ref_id", "1'='1"):
+            assert not any(part_of_an_id in expression for expression, _ in made)
+
+    def test_document_is_not_searched_for_ids_when_none_has_to_be_resolved(self, searches, invalid_id):
+        label = '<span id="label">Label</span>'
+        without_ids = self._searches_of(searches, label, '<a aria-label="Label" href="/item/0">go</a>')
+        # The pass that collects the IDs is the one search more that a link referring to an ID takes
+        assert len(self._searches_of(searches, label, self._link("label", "/item/0"))) == len(without_ids) + 1
+        for link in (
+            # aria-label is used when present
+            '<a aria-label="Label" aria-labelledby="label" href="/item/0">go</a>',
+            # No ID in the attribute
+            '<a aria-labelledby="" href="/item/0">go</a>',
+            '<a aria-labelledby="  " href="/item/0">go</a>',
+            # Only an ID that is not XML compatible, and which is therefore ignored
+            f'<a aria-labelledby="{invalid_id}" href="/item/0">go</a>',
+            # Only <a> and <area> elements are candidates
+            '<div aria-labelledby="label">go</div>',
+        ):
+            assert self._searches_of(searches, label, link) == without_ids
+        # A rel="next" link is returned before any label is looked at
+        rel_next = _REL_NEXT_LINK.format(href="/list?page=2")
+        assert len(self._searches_of(searches, label, self._link("label"), rel_next)) == 1
+
+    def test_ids_are_collected_again_for_each_call(self, searches):
+        response = self._make_response(_BODY_PAGE.format(links=self._NEXT_LABEL + self._link()), url=_PLAIN_URL)
+        del searches[:]
+        assert response.next_page_url() == "https://example.com/list?page=2"
+        first_call = list(searches)
+        # Nothing is kept on the response: the next call makes the same searches
+        assert response.next_page_url() == "https://example.com/list?page=2"
+        assert searches == first_call + first_call
 
     def test_labels_are_resolved_separately_for_each_response(self):
         def response(label: str) -> Response:

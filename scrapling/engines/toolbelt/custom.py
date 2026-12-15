@@ -92,6 +92,59 @@ def _is_next_page_label(label: str) -> bool:
     return phrase is not None and _LETTER_OR_DIGIT.search(label, phrase.end()) is None
 
 
+# The characters that XML does not allow: everything outside the ``Char`` production of XML 1.0. lxml refuses the
+# value of an XPath variable that holds one of them, so when ``aria-labelledby`` IDs were looked up as XPath variables
+# such an ID could not be looked up and was ignored. The index that replaced the lookups ignores the same IDs.
+_XML_INCOMPATIBLE_CHARACTER = re.compile(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+class _LabelTexts:
+    """The texts that ``aria-labelledby`` IDs resolve to in one document.
+
+    Looking up each ID with a query of its own walks the whole document once per ID. Instead, the ``id`` attributes
+    of the document are collected in a single pass, which is made when the first ID has to be resolved, and each ID
+    is then found in that index. The text of an element is extracted when its ID is first asked for, and kept.
+
+    An instance serves one ``Response.next_page_url()`` call: the index and the texts are not kept on the response.
+    """
+
+    __slots__ = ("_document", "_id_attributes", "_texts")
+
+    def __init__(self, document: Selector) -> None:
+        self._document = document
+        # ID -> the ``id`` attributes with that value, in document order. Collected on first use.
+        self._id_attributes: Optional[dict[str, list[Selector]]] = None
+        # ID -> text, for the IDs asked for so far
+        self._texts: dict[str, str] = {}
+
+    def text_of(self, element_id: str) -> str:
+        """Return the text content of the element with the given ID, or an empty string if there is none.
+
+        When several elements carry the ID, the first one in document order that has text is used. An ID that is
+        not XML compatible is ignored, like an ID that no element carries.
+        """
+        text = self._texts.get(element_id)
+        if text is None:
+            text = self._texts[element_id] = self._extract_text(element_id)
+        return text
+
+    def _extract_text(self, element_id: str) -> str:
+        if _XML_INCOMPATIBLE_CHARACTER.search(element_id):
+            return ""
+        if self._id_attributes is None:
+            self._id_attributes = {}
+            # The one pass over the document. No ID is part of the expression, or passed to it.
+            for attribute in self._document.xpath("//@id"):
+                self._id_attributes.setdefault(str(attribute), []).append(attribute)
+        for attribute in self._id_attributes.get(element_id, ()):
+            # The parent of an attribute is the element that carries it
+            element = cast(Selector, attribute.parent)
+            text = str(element.get_all_text(strip=True))
+            if text:
+                return text
+        return ""
+
+
 # Common URL query/path patterns that indicate a numbered page.
 _PAGE_NUMBER_URL_PATTERNS = (
     re.compile(r"[?&]page=(\d+)(?:&|$)", re.IGNORECASE),
@@ -345,9 +398,9 @@ class Response(Selector):
         the label (per the ARIA spec). Both kinds of label are held to the same rule,
         ``_is_next_page_label``.
         """
-        # Looking up an ID searches the whole document, so the text found for an ID is kept and each ID is
-        # looked up only once, however many links refer to it.
-        label_texts: dict[str, str] = {}
+        # The IDs of the document are indexed at most once, and the text found for an ID is kept, however many
+        # links refer to it. Both last for this call only.
+        label_texts = _LabelTexts(self)
         for element in self.css("a[aria-label], a[aria-labelledby], area[aria-label], area[aria-labelledby]"):
             aria_label = element.attrib.get("aria-label")
             if aria_label:
@@ -362,47 +415,24 @@ class Response(Selector):
                 if href:
                     yield str(href)
 
-    def _resolve_aria_labelledby(self, label_id_ref: str, label_texts: Optional[dict[str, str]] = None) -> str:
+    def _resolve_aria_labelledby(self, label_id_ref: str, label_texts: Optional[_LabelTexts] = None) -> str:
         """Resolve aria-labelledby ID reference(s) to concatenated element text.
 
         ``aria-labelledby`` contains space-separated element IDs. Each referenced
-        element is looked up in the whole document, and the text content of the
+        element is found anywhere in the document, and the text content of the
         elements is joined with spaces in the order of the IDs. When several elements
         carry the same ID, the first one in document order that has text is used. An ID
-        that cannot be looked up is ignored, like an ID that matches no element.
+        that is not XML compatible is ignored, like an ID that matches no element.
 
         :param label_id_ref: The value of the ``aria-labelledby`` attribute.
-        :param label_texts: The text found so far for each ID. IDs in it are not looked
-            up again, and the IDs looked up here are added to it.
+        :param label_texts: The texts of the document's IDs, to share between the
+            elements of one ``next_page_url()`` call. Without it, the IDs are resolved
+            on their own.
         """
         if label_texts is None:
-            label_texts = {}
-        parts: list[str] = []
-        for ref_id in str(label_id_ref).split():
-            ref_id = ref_id.strip()
-            if not ref_id:
-                continue
-            if ref_id in label_texts:
-                if label_texts[ref_id]:
-                    parts.append(label_texts[ref_id])
-                continue
-            label_texts[ref_id] = ""
-            # The ID is bound as an XPath variable, never written into the expression. The expression
-            # finds the same elements as ``//*[@id=$ref_id]`` (every element in the document with that
-            # ID, in document order); starting from the ``id`` attributes is faster on large documents.
-            try:
-                ref_elements = self.xpath("//@id[.=$ref_id]/..", ref_id=ref_id)
-            except ValueError:
-                # lxml refuses a variable value that is not XML compatible (e.g. one holding a
-                # control character), so such an ID cannot be looked up; it is ignored.
-                continue
-            for ref_element in ref_elements:
-                text = str(ref_element.get_all_text(strip=True))
-                if text:
-                    label_texts[ref_id] = text
-                    parts.append(text)
-                    break
-        return " ".join(parts)
+            label_texts = _LabelTexts(self)
+        texts = (label_texts.text_of(ref_id) for ref_id in str(label_id_ref).split())
+        return " ".join(text for text in texts if text)
 
     def _iter_text_candidates(self):
         """Yield href URLs from <a> elements whose text matches a next-page keyword.
