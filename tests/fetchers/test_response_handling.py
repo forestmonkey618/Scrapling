@@ -1,3 +1,5 @@
+import itertools
+from html import escape
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -863,8 +865,8 @@ MALFORMED_NEXT_HREFS = [
 
 _BODY_PAGE = "<html><head></head><body>{links}</body></html>"
 _HEAD_PAGE = "<html><head>{links}</head><body></body></html>"
-# <body> carries the label id: the text of the page, which starts with "Next page", labels the links referring to it.
-_LABELLED_PAGE = '<html><head></head><body id="next-label">Next page {links}</body></html>'
+# The page holds one label, "Next page", for the links that refer to it by ID.
+_LABELLED_PAGE = '<html><head></head><body><span id="next-label">Next page</span>{links}</body></html>'
 
 _REL_NEXT_LINK = '<a rel="next" href="{href}">go</a>'
 _ARIA_LABEL_LINK = '<a aria-label="Next page" href="{href}">go</a>'
@@ -1152,7 +1154,7 @@ class TestNextPageUrlInvalidAriaLabelledby:
 
     @classmethod
     def _detect(cls, *links: str, url: str = _PLAIN_URL):
-        # <body id="next-label"> is the only label on the page, and its text starts with "Next page"
+        # <span id="next-label">Next page</span> is the only label on the page
         return cls._make_response(_LABELLED_PAGE.format(links="".join(links)), url=url).next_page_url()
 
     def test_looking_up_the_invalid_id_raises(self, invalid_id):
@@ -1357,9 +1359,14 @@ class TestNextPageUrlNestedAriaLabelledby:
         link = self._link()
         in_the_head = f'<html><head><title id="next-label">Next page</title></head><body>{link}</body></html>'
         assert self._make_response(in_the_head, url=_PLAIN_URL).next_page_url() == "https://example.com/list?page=2"
-        # The root element is part of the document too
-        on_the_root = f'<html id="next-label"><head><title>Next page</title></head><body>{link}</body></html>'
+        # The root element is part of the document too. Its label is the text of the whole page, which has to be a
+        # next-page label as a whole, so the link holds no text of its own.
+        textless = '<a aria-labelledby="next-label" href="/list?page=2"></a>'
+        on_the_root = f'<html id="next-label"><head><title>Next page</title></head><body>{textless}</body></html>'
         assert self._make_response(on_the_root, url=_PLAIN_URL).next_page_url() == "https://example.com/list?page=2"
+        # With the text of the link in it ("Next page go"), the text of the page is not a next-page label
+        with_link_text = on_the_root.replace(textless, link)
+        assert self._make_response(with_link_text, url=_PLAIN_URL).next_page_url() is None
 
     # --- Several IDs ---
 
@@ -1370,8 +1377,11 @@ class TestNextPageUrlNestedAriaLabelledby:
         # An ID that is listed twice is used twice, as before
         assert self._label_text("second first second", labels) == "two one two"
         go_to = '<span id="go-label">Go to the</span>'
-        for ids in ("go-label next-label", "next-label go-label"):
-            assert self._detect(go_to, self._NEXT_LABEL, self._link(ids)) == "https://example.com/list?page=2"
+        # The order decides what the label says: "Go to the Next page" names a next-page control ...
+        in_order = self._link("go-label next-label")
+        assert self._detect(go_to, self._NEXT_LABEL, in_order) == "https://example.com/list?page=2"
+        # ... and "Next page Go to the" does not
+        assert self._detect(go_to, self._NEXT_LABEL, self._link("next-label go-label")) is None
 
     def test_missing_ids_beside_a_valid_nested_id_are_ignored(self):
         for ids in ("missing next-label", "next-label missing", "missing next-label other"):
@@ -1413,7 +1423,9 @@ class TestNextPageUrlNestedAriaLabelledby:
     # --- Behaviour that is unchanged ---
 
     def test_labels_on_head_and_body_still_resolve(self):
-        on_body = _LABELLED_PAGE.format(links=self._link())
+        # The label of <body> is the text of the whole body, so the link holds no text of its own
+        textless = '<a aria-labelledby="next-label" href="/list?page=2"></a>'
+        on_body = f'<html><head></head><body id="next-label">Next page {textless}</body></html>'
         assert self._make_response(on_body, url=_PLAIN_URL).next_page_url() == "https://example.com/list?page=2"
         on_head = '<html><head id="next-label"><title>Next page</title></head><body>' + self._link() + "</body></html>"
         assert self._make_response(on_head, url=_PLAIN_URL).next_page_url() == "https://example.com/list?page=2"
@@ -1493,10 +1505,12 @@ class TestNextPageUrlNestedAriaLabelledby:
 
     def test_duplicate_id_rule_is_the_one_already_used_for_head_and_body(self):
         # <head> and <body> were the only elements that could share an ID that resolved
+        # The label of <body> is the text of the whole body, so the link holds no text of its own
+        link = '<a aria-labelledby="dup" href="/list?page=2"></a>'
         page = '<html><head id="dup">{title}</head><body id="dup">Next page {link}</body></html>'
-        with_title = page.format(title="<title>Previous page</title>", link=self._link("dup"))
+        with_title = page.format(title="<title>Previous page</title>", link=link)
         assert self._make_response(with_title, url=_PLAIN_URL).next_page_url() is None
-        without_title = page.format(title="", link=self._link("dup"))
+        without_title = page.format(title="", link=link)
         assert self._make_response(without_title, url=_PLAIN_URL).next_page_url() == "https://example.com/list?page=2"
 
     # --- An ID is looked up once, however many links refer to it ---
@@ -1545,3 +1559,346 @@ class TestNextPageUrlNestedAriaLabelledby:
         # Asking again gives the same answers
         assert next_page.next_page_url() == "https://example.com/list?page=2"
         assert previous_page.next_page_url() is None
+
+
+# Titles of products, property listings and articles. Each holds a next-page keyword or arrow, except for
+# "Shoulder Bag" (there is a "u" before the "l"), and none is the name of a pagination control.
+CONTENT_TITLES = [
+    pytest.param("Bamboo Toothbrush Holder", id="older-in-holder"),
+    pytest.param("Shoulder Bag", id="no-keyword-in-shoulder"),
+    pytest.param("Document Folder", id="older-in-folder"),
+    pytest.param("Next Generation Toothbrush", id="starts-with-next"),
+    pytest.param("Newer Model Smartphone", id="starts-with-newer"),
+    pytest.param("Older Model Replacement Parts", id="starts-with-older"),
+    pytest.param("Kids > Shoes", id="greater-than-in-the-middle"),
+    pytest.param("Sofa › Bed", id="arrow-in-the-middle"),
+    pytest.param("» Garden Furniture Set", id="arrow-first"),
+    pytest.param("Garden Furniture Set »", id="arrow-last"),
+    pytest.param("> 100 Piece Puzzle", id="greater-than-first"),
+    pytest.param("Next to the park: 2 bed flat", id="listing-starts-with-next"),
+    pytest.param("Older farmhouse with newer kitchen", id="listing-with-older-and-newer"),
+    pytest.param("3 bed house next to the station", id="listing-with-next-in-the-middle"),
+    pytest.param("What comes next for Python packaging", id="article-with-next-in-the-middle"),
+]
+
+# The labels that are the name of a next-page control.
+NEXT_PAGE_LABELS = [
+    # The accepted names
+    pytest.param("Next", id="next"),
+    pytest.param("Next page", id="next-page"),
+    pytest.param("Go to next page", id="go-to-next-page"),
+    pytest.param("Go to the next page", id="go-to-the-next-page"),
+    pytest.param("Older", id="older"),
+    pytest.param("Older posts", id="older-posts"),
+    pytest.param("Older entries", id="older-entries"),
+    pytest.param("Newer", id="newer"),
+    pytest.param("Newer posts", id="newer-posts"),
+    pytest.param("Newer entries", id="newer-entries"),
+    # An arrow on its own
+    pytest.param("›", id="arrow"),
+    pytest.param("»", id="double-arrow"),
+    pytest.param(">", id="greater-than"),
+    # Letter case is ignored
+    pytest.param("NEXT", id="upper-case"),
+    pytest.param("next page", id="lower-case"),
+    pytest.param("nExT pAgE", id="mixed-case"),
+    pytest.param("GO TO THE NEXT PAGE", id="upper-case-phrase"),
+    # Whitespace around the label is ignored, and any amount of it may separate the words
+    pytest.param("  Next page  ", id="spaces-around"),
+    pytest.param("Next    page", id="several-spaces"),
+    pytest.param("Next\tpage", id="tab"),
+    pytest.param("Next\npage", id="line-break"),
+    pytest.param("Next\u00a0page", id="no-break-space"),
+    pytest.param("\n    Go to\n    next page\n", id="label-on-several-lines"),
+    pytest.param(" › ", id="spaces-around-an-arrow"),
+    # Punctuation and symbols around the label are ignored
+    pytest.param("Next »", id="double-arrow-after"),
+    pytest.param("Next ›", id="arrow-after"),
+    pytest.param("Next >", id="greater-than-after"),
+    pytest.param("Next →", id="other-arrow-after"),
+    pytest.param("Next page »", id="arrow-after-a-phrase"),
+    pytest.param("» Next", id="arrow-before"),
+    pytest.param("← Older posts", id="other-arrow-before"),
+    pytest.param("[Next]", id="brackets"),
+    pytest.param("Next…", id="ellipsis"),
+    pytest.param("Next\u00a0»", id="no-break-space-and-arrow"),
+]
+
+# Labels that are not the name of a next-page control. All but the last group hold a next-page keyword or arrow,
+# and were accepted when a label only had to contain one.
+OTHER_LABELS = [
+    # A next-page phrase with other words around it
+    pytest.param("Next page of results", id="next-page-of-results"),
+    pytest.param("Go to next page, page 2", id="go-to-next-page-page-2"),
+    pytest.param("Next chapter", id="next-chapter"),
+    pytest.param("Next 10", id="next-10"),
+    pytest.param("Older comments", id="older-comments"),
+    pytest.param("Pagination: next", id="pagination-next"),
+    pytest.param("Previous / Next", id="previous-and-next"),
+    pytest.param("Next page Next page", id="phrase-twice"),
+    # A keyword written together with something else
+    pytest.param("Nextpage", id="no-space"),
+    pytest.param("Next-page", id="hyphen"),
+    pytest.param("next_page", id="underscore"),
+    pytest.param("Next2", id="digit-after"),
+    # Arrows that are not one arrow on its own
+    pytest.param(">>", id="two-greater-than"),
+    pytest.param("»»", id="two-double-arrows"),
+    pytest.param("› ›", id="two-arrows-apart"),
+    pytest.param("Next > Page", id="arrow-inside-a-phrase"),
+    # No keyword and no next-page arrow
+    pytest.param("→", id="other-arrow-alone"),
+    pytest.param("Previous page", id="previous-page"),
+    pytest.param("Page 2", id="page-2"),
+    pytest.param("Menu", id="menu"),
+    pytest.param("…", id="punctuation-only"),
+]
+
+# In a product grid, the title of a product is the text of the product link as well as its label.
+GRID_TITLES = [
+    pytest.param("Bamboo Toothbrush Holder", id="holder"),
+    pytest.param("Shoulder Bag", id="shoulder"),
+    pytest.param("Document Folder", id="folder"),
+    pytest.param("Kids > Shoes", id="greater-than-in-the-middle"),
+    pytest.param("Sofa › Bed", id="arrow-in-the-middle"),
+]
+# These titles start with a keyword or an arrow.
+GRID_TITLES_STARTING_WITH_A_KEYWORD = [
+    pytest.param("Next Generation Toothbrush", id="next-generation"),
+    pytest.param("Newer Model Smartphone", id="newer-model"),
+    pytest.param("Older Model Replacement Parts", id="older-model"),
+    pytest.param("» Garden Furniture Set", id="arrow-first"),
+    pytest.param("> 100 Piece Puzzle", id="greater-than-first"),
+    pytest.param("Next to the park: 2 bed flat", id="listing-next-to"),
+    pytest.param("Older farmhouse with newer kitchen", id="listing-older-and-newer"),
+]
+
+_GRID_URL = "https://shop.example/collections/all"
+_GRID_NEXT_PAGE = "https://shop.example/collections/all?page=2"
+# The link to the next page of a product grid, marked by a higher-priority signal than link text:
+# the pagination of Shopify's Dawn theme (an ``aria-label`` on a link that holds an icon), or ``rel="next"``.
+GRID_PAGINATION_BY_LABEL_OR_REL = [
+    pytest.param(
+        '<nav aria-label="Pagination"><a aria-current="page" aria-label="Page 1">1</a>'
+        '<a aria-label="Page 2" href="/collections/all?page=2">2</a>'
+        '<a aria-label="Next page" href="/collections/all?page=2"><svg></svg></a></nav>',
+        id="aria-label-on-the-next-link",
+    ),
+    pytest.param('<nav><a rel="next" href="/collections/all?page=2"><svg></svg></a></nav>', id="rel-next"),
+]
+# ... and marked by link text or by its page number only: (pagination markup, URL of the page).
+GRID_PAGINATION_BY_TEXT_OR_NUMBER = [
+    pytest.param('<nav><a href="/collections/all?page=2">Next</a></nav>', _GRID_URL, id="link-text"),
+    pytest.param(
+        '<nav><a href="/collections/all?page=1">1</a><a href="/collections/all?page=2">2</a></nav>',
+        _GRID_URL + "?page=1",
+        id="page-number",
+    ),
+]
+
+LABEL_ATTRIBUTES = ["aria-label", "aria-labelledby"]
+
+
+class TestNextPageUrlLabelAccuracy:
+    """Response.next_page_url() accepts an accessibility label only when the whole label names a next-page control.
+
+    A label used to be accepted when it contained a next-page keyword anywhere, so a product link labelled
+    "Bamboo Toothbrush Holder" ("older") was returned as the next page. ``aria-label`` and ``aria-labelledby``
+    follow the same rule, so the tests run for both.
+    """
+
+    _make_response = staticmethod(TestNextPageUrl._make_response)
+    _IMAGE = '<img src="/image.png" alt="">'
+    _label_ids = itertools.count(1)
+
+    @classmethod
+    def _link(cls, attribute: str, label: str, href: str = "/list?page=2", text: str = "") -> str:
+        """A link that carries the label through the given attribute.
+
+        Without ``text`` the link holds an image only, so that it can be found through its label alone.
+        """
+        content = escape(text) or cls._IMAGE
+        if attribute == "aria-label":
+            return f'<a aria-label="{escape(label)}" href="{href}">{content}</a>'
+        label_id = f"label-{next(cls._label_ids)}"
+        link = f'<a aria-labelledby="{label_id}" href="{href}">{content}</a>'
+        return f'{link}<span id="{label_id}">{escape(label)}</span>'
+
+    @classmethod
+    def _detect(cls, *body: str, url: str = _PLAIN_URL):
+        return cls._make_response(_BODY_PAGE.format(links="".join(body)), url=url).next_page_url()
+
+    # --- Labels that name a next-page control ---
+
+    @pytest.mark.parametrize("attribute", LABEL_ATTRIBUTES)
+    @pytest.mark.parametrize("label", NEXT_PAGE_LABELS)
+    def test_next_page_label_is_detected(self, attribute, label):
+        result = self._detect(self._link(attribute, label))
+        assert result == "https://example.com/list?page=2"
+        assert type(result) is str
+
+    # --- Labels that do not ---
+
+    @pytest.mark.parametrize("attribute", LABEL_ATTRIBUTES)
+    @pytest.mark.parametrize("label", OTHER_LABELS)
+    def test_other_label_is_not_detected(self, attribute, label):
+        assert self._detect(self._link(attribute, label)) is None
+
+    @pytest.mark.parametrize("attribute", LABEL_ATTRIBUTES)
+    @pytest.mark.parametrize("title", CONTENT_TITLES)
+    def test_content_title_is_not_a_next_page_label(self, attribute, title):
+        assert self._detect(self._link(attribute, title, "/products/1")) is None
+
+    @pytest.mark.parametrize("attribute", LABEL_ATTRIBUTES)
+    @pytest.mark.parametrize("title", CONTENT_TITLES)
+    def test_next_page_link_after_a_content_title_is_returned(self, attribute, title):
+        product = self._link(attribute, title, "/products/1")
+        # ... whichever signal marks the link to the next page
+        by_label = self._link(attribute, "Next page")
+        assert self._detect(product, by_label) == "https://example.com/list?page=2"
+        assert self._detect(product, _REL_NEXT_LINK.format(href="/list?page=2")) == "https://example.com/list?page=2"
+        assert self._detect(product, _TEXT_LINK.format(href="/list?page=2")) == "https://example.com/list?page=2"
+        numbered = '<a href="/list?page=2">2</a>'
+        assert self._detect(product, numbered, url=_NUMBERED_URL) == "https://example.com/list?page=2"
+
+    # --- Several referenced IDs make one label ---
+
+    @pytest.mark.parametrize(
+        "ids,names_next_page",
+        [
+            pytest.param("next", True, id="one-id"),
+            pytest.param("next page", True, id="two-ids"),
+            pytest.param("go next page", True, id="three-ids"),
+            pytest.param("missing next page", True, id="missing-id-first"),
+            pytest.param("next missing page", True, id="missing-id-in-the-middle"),
+            pytest.param("page next", False, id="two-ids-in-the-other-order"),
+            pytest.param("next page go", False, id="three-ids-in-another-order"),
+            pytest.param("next next", False, id="same-id-twice"),
+            pytest.param("page", False, id="word-that-is-no-label"),
+            pytest.param("title", False, id="title"),
+            pytest.param("title sale", False, id="title-and-badge"),
+            pytest.param("next sale", False, id="label-and-badge"),
+            pytest.param("next title", False, id="label-and-title"),
+        ],
+    )
+    def test_several_ids_are_judged_as_one_label(self, ids, names_next_page):
+        words = (
+            '<span id="go">Go to the</span><span id="next">Next</span><span id="page">page</span>'
+            '<span id="title">Next Generation Toothbrush</span><span id="sale">Sale</span>'
+        )
+        link = f'<a aria-labelledby="{ids}" href="/list?page=2">{self._IMAGE}</a>'
+        assert self._detect(words, link) == ("https://example.com/list?page=2" if names_next_page else None)
+
+    def test_aria_label_is_judged_instead_of_aria_labelledby(self):
+        labels = '<span id="next">Next page</span><span id="title">Next Generation Toothbrush</span>'
+
+        def link(label: str, ids: str) -> str:
+            return f'<a aria-label="{label}" aria-labelledby="{ids}" href="/list?page=2">{self._IMAGE}</a>'
+
+        # aria-label is the label when present, whatever the element named by aria-labelledby says
+        assert self._detect(labels, link("Next Generation Toothbrush", "next")) is None
+        assert self._detect(labels, link("Next page", "title")) == "https://example.com/list?page=2"
+        # An empty aria-label is no label, so aria-labelledby is used
+        assert self._detect(labels, link("", "next")) == "https://example.com/list?page=2"
+        assert self._detect(labels, link("", "title")) is None
+
+    # --- Signal precedence and URL rules are unchanged ---
+
+    @pytest.mark.parametrize("attribute", LABEL_ATTRIBUTES)
+    def test_signal_precedence_is_unchanged(self, attribute):
+        product = self._link(attribute, "Next Generation Toothbrush", "/products/1")
+        labelled = self._link(attribute, "Next page", "/list?page=3")
+        # rel="next" outranks a label
+        rel_next = _REL_NEXT_LINK.format(href="/list?page=5")
+        assert self._detect(product, labelled, rel_next) == "https://example.com/list?page=5"
+        # A label outranks link text, wherever the two links are in the document
+        text = _TEXT_LINK.format(href="/list?page=4")
+        assert self._detect(text, product, labelled) == "https://example.com/list?page=3"
+        assert self._detect(product, labelled, text) == "https://example.com/list?page=3"
+        # A label outranks numbered pagination
+        numbered = '<a href="/list?page=7">7</a>'
+        assert self._detect(numbered, product, labelled, url=_NUMBERED_URL) == "https://example.com/list?page=3"
+        # The first next-page label in document order wins
+        later = self._link(attribute, "Next", "/list?page=4")
+        assert self._detect(product, labelled, later) == "https://example.com/list?page=3"
+
+    @pytest.mark.parametrize("attribute", LABEL_ATTRIBUTES)
+    def test_link_with_another_label_still_matches_lower_priority_signals(self, attribute):
+        # Only the label is not a next-page label: the text and the URL of the link are still considered
+        by_text = self._link(attribute, "Results navigation", "/list?page=3", text="Next")
+        assert self._detect(by_text) == "https://example.com/list?page=3"
+        by_number = self._link(attribute, "Page 2", "/list?page=2")
+        assert self._detect(by_number) is None
+        assert self._detect(by_number, url=_NUMBERED_URL) == "https://example.com/list?page=2"
+
+    @pytest.mark.parametrize("attribute", LABEL_ATTRIBUTES)
+    def test_url_rules_still_apply_to_a_link_with_a_next_page_label(self, attribute):
+        rejected_hrefs = (
+            "https://other.example/list?page=2",  # cross-origin
+            "http://example.com/list?page=2",  # other scheme, so another origin
+            "https://example.com:8443/list?page=2",  # other port, so another origin
+            "/list",  # the page itself
+            "#next",  # fragment only
+            "/list?page=2#top",  # URL with a fragment
+            "javascript:void(0)",  # not HTTP(S)
+            "http://[::1/list?page=2",  # URL that cannot be parsed
+        )
+        links = [self._link(attribute, "Next page", href) for href in rejected_hrefs]
+        assert self._detect(*links) is None
+        assert self._detect(*links, self._link(attribute, "Next page")) == "https://example.com/list?page=2"
+        # A next-page label on a link without href is not a candidate
+        without_href = self._link(attribute, "Next page").replace(' href="/list?page=2"', "")
+        assert self._detect(without_href) is None
+
+    # --- Product grids ---
+
+    @classmethod
+    def _grid(cls, attribute: str, title: str) -> str:
+        """A grid of 24 products. The seventh and the eighth product have the given title.
+
+        With ``aria-labelledby`` the cards follow the product card of Shopify's Dawn theme: the product link names
+        itself and the badge of the product, so its label is its own text, followed by "Sale" where the product
+        has a badge (every third product, the seventh among them). With ``aria-label`` a card has an image link
+        labelled with the title, and a link with the title as text.
+        """
+        cards = []
+        for number in range(1, 25):
+            name = escape(title if number in (7, 8) else f"Cotton T-Shirt No. {number}")
+            href = f"/products/item-{number}"
+            if attribute == "aria-labelledby":
+                link_id, badge_id = f"CardLink-{number}", f"Badge-{number}"
+                link = f'<a id="{link_id}" aria-labelledby="{link_id} {badge_id}" href="{href}">{name}</a>'
+                badge = f'<span id="{badge_id}">Sale</span>' if number % 3 == 1 else ""
+                card = f"<h3>{link}</h3>{badge}"
+            else:
+                card = f'<a aria-label="{name}" href="{href}">{cls._IMAGE}</a><h3><a href="{href}">{name}</a></h3>'
+            cards.append(f"<li>{card}</li>")
+        return '<ul class="product-grid">' + "".join(cards) + "</ul>"
+
+    @pytest.mark.parametrize("attribute", LABEL_ATTRIBUTES)
+    @pytest.mark.parametrize("pagination", GRID_PAGINATION_BY_LABEL_OR_REL)
+    @pytest.mark.parametrize("title", GRID_TITLES + GRID_TITLES_STARTING_WITH_A_KEYWORD)
+    def test_next_page_link_after_a_product_grid_is_returned(self, attribute, pagination, title):
+        # With aria-labelledby, the Bamboo Toothbrush Holder and the aria-label on the next link, this is the
+        # page for which the seventh product was returned instead of the second page
+        result = self._detect(self._grid(attribute, title), pagination, url=_GRID_URL)
+        assert result == _GRID_NEXT_PAGE
+        assert type(result) is str
+
+    # The titles that start with a keyword are left out of the next two tests: the link-text signal takes the text
+    # of such a product link for a next-page keyword, with or without a label on the link.
+
+    @pytest.mark.parametrize("attribute", LABEL_ATTRIBUTES)
+    @pytest.mark.parametrize("pagination,url", GRID_PAGINATION_BY_TEXT_OR_NUMBER)
+    @pytest.mark.parametrize("title", GRID_TITLES)
+    def test_lower_priority_next_page_link_after_a_product_grid_is_returned(self, attribute, pagination, url, title):
+        assert self._detect(self._grid(attribute, title), pagination, url=url) == _GRID_NEXT_PAGE
+
+    @pytest.mark.parametrize("attribute", LABEL_ATTRIBUTES)
+    @pytest.mark.parametrize("title", GRID_TITLES)
+    def test_product_grid_without_a_next_page_link_has_no_next_page(self, attribute, title):
+        assert self._detect(self._grid(attribute, title), url=_GRID_URL) is None
+        # ... on any page of the collection
+        assert self._detect(self._grid(attribute, title), url=_GRID_URL + "?page=3") is None
+        earlier_pages = '<nav><a href="/collections/all?page=1">1</a><a href="/collections/all?page=2">2</a></nav>'
+        assert self._detect(self._grid(attribute, title), earlier_pages, url=_GRID_URL + "?page=3") is None
