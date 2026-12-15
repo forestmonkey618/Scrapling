@@ -3,6 +3,7 @@ Functions related to custom types or type checking
 """
 
 import re
+from typing import NamedTuple
 from urllib.parse import urlparse
 from functools import lru_cache
 
@@ -30,19 +31,285 @@ if TYPE_CHECKING:
 _NON_INHERITABLE_KWARGS = frozenset({"method", "data", "json", "params", "files", "multipart"})
 
 # Signals used by Response.next_page_url(), checked in strict precedence order.
-# Priority 1 (rel="next") is handled by attribute inspection; the text/aria sets
-# below are used for priorities 2 and 3.
-_NEXT_PAGE_TEXT_SIGNALS = frozenset(
+# Priority 1 (rel="next") is handled by attribute inspection; priorities 2 (accessibility
+# labels) and 3 (link text) use the label rule below.
+
+# The names of a next-page control that Response.next_page_url() accepts as an accessibility label or as the text
+# of a link. A label has to be one of them as a whole (see ``_is_next_page_label``): a label that merely contains
+# one of the words, like the product title "Next Generation Toothbrush", is not the name of a pagination control.
+_NEXT_PAGE_LABEL_PHRASES = frozenset(
     {
         "next",
-        "›",
-        ">",
-        "»",
         "next page",
+        "go to next page",
+        "go to the next page",
         "older",
+        "older posts",
+        "older entries",
         "newer",
+        "newer posts",
+        "newer entries",
     }
 )
+# An arrow is a next-page label only on its own.
+_NEXT_PAGE_LABEL_ARROWS = frozenset({"›", "»", ">"})
+
+# The phrases as one pattern: the words of a phrase may be separated by any whitespace, and a longer phrase is
+# tried before the phrases it starts with ("next page" before "next").
+_NEXT_PAGE_LABEL_PHRASE = re.compile(
+    "|".join(
+        r"\s+".join(phrase.split())
+        for phrase in sorted(_NEXT_PAGE_LABEL_PHRASES, key=lambda phrase: (-len(phrase), phrase))
+    )
+)
+_LETTER_OR_DIGIT = re.compile(r"[^\W_]")
+
+
+def _is_next_page_label(label: str) -> bool:
+    """Tell whether a label is, as a whole, the name of a next-page control.
+
+    The label is an accessibility label or the text of a link. Letter case and the amount of whitespace are
+    ignored, and so are the characters around the label that are neither letters nor digits, like the arrow in
+    "Next »". What remains has to be exactly one of ``_NEXT_PAGE_LABEL_PHRASES``. A label without any letter or
+    digit has to be one of ``_NEXT_PAGE_LABEL_ARROWS``.
+    """
+    label = label.lower()
+    first = _LETTER_OR_DIGIT.search(label)
+    if first is None:
+        return label.strip() in _NEXT_PAGE_LABEL_ARROWS
+    phrase = _NEXT_PAGE_LABEL_PHRASE.match(label, first.start())
+    # Only decoration may follow the phrase: a letter or a digit after it makes this another label.
+    return phrase is not None and _LETTER_OR_DIGIT.search(label, phrase.end()) is None
+
+
+# The most letters and digits that a next-page label holds (those of the longest phrase), and the most characters
+# that one without letters or digits holds (those of the longest arrow).
+_NEXT_PAGE_LABEL_LETTERS = max(len(_LETTER_OR_DIGIT.findall(phrase)) for phrase in _NEXT_PAGE_LABEL_PHRASES)
+_NEXT_PAGE_LABEL_ARROW_LENGTH = max(len(arrow) for arrow in _NEXT_PAGE_LABEL_ARROWS)
+
+
+class _LabelDigest(NamedTuple):
+    """What ``_is_next_page_label`` needs of a label, so that the label itself does not have to be kept.
+
+    A label is taken in one text node at a time, each without the whitespace around it. The rule looks at the
+    letters and digits of a label and ignores the decoration around them, so a digest keeps the text nodes that
+    hold a letter or a digit, of which a next-page label has few, and of the other text nodes only where they are.
+    ``_is_next_page_label(digest.words)`` is what the rule answers for the whole label.
+
+    ``None`` takes the place of the digest of a label that the rule turns down whatever else the label holds.
+    """
+
+    # The number of letters and digits in the label
+    letters: int
+    # The text nodes that hold them, joined as they are in the label. For a label without letters or digits: the
+    # label itself as long as it may be an arrow, and nothing once it is longer than the longest one
+    words: str
+    # Whether a text node of mere decoration comes before the words. For a label without letters or digits: whether
+    # the label has text
+    leading: bool
+    # Whether a text node of mere decoration comes after the words
+    trailing: bool
+
+
+_NO_LABEL_TEXT = _LabelDigest(0, "", False, False)
+
+
+def _digest_text_node(text: Optional[str]) -> Optional[_LabelDigest]:
+    """Return the digest of one text node of a label.
+
+    The text node is taken the way ``Selector.get_all_text(strip=True)`` takes it: without the whitespace around
+    it, and not at all when nothing else is in it.
+    """
+    text = text.strip() if text else ""
+    if not text:
+        return _NO_LABEL_TEXT
+    letters = 0
+    for _ in _LETTER_OR_DIGIT.finditer(text):
+        letters += 1
+        if letters > _NEXT_PAGE_LABEL_LETTERS:
+            return None
+    if letters:
+        return _LabelDigest(letters, text, False, False)
+    return _LabelDigest(0, text if len(text) <= _NEXT_PAGE_LABEL_ARROW_LENGTH else "", True, False)
+
+
+def _join_digests(
+    first: Optional[_LabelDigest], second: Optional[_LabelDigest], separator: str
+) -> Optional[_LabelDigest]:
+    """Return the digest of two parts of a label, the second one following the first one after the separator.
+
+    ``None`` is returned for a label that is no next-page label whatever follows it: one with more letters and
+    digits than the longest phrase, or one with a text node of mere decoration between its words. The rule ignores
+    decoration around the phrase only.
+    """
+    if first is None or second is None:
+        return None
+    if first == _NO_LABEL_TEXT:
+        return second
+    if second == _NO_LABEL_TEXT:
+        return first
+    letters = first.letters + second.letters
+    if letters > _NEXT_PAGE_LABEL_LETTERS:
+        return None
+    if first.letters and second.letters:
+        if first.trailing or second.leading:
+            return None
+        return _LabelDigest(letters, first.words + separator + second.words, first.leading, second.trailing)
+    if first.letters:
+        return first._replace(trailing=True)
+    if second.letters:
+        return second._replace(leading=True)
+    # Decoration twice. It is kept only while both parts are, and while the whole is no longer than an arrow
+    symbols = first.words + separator + second.words if first.words and second.words else ""
+    return _LabelDigest(0, symbols if len(symbols) <= _NEXT_PAGE_LABEL_ARROW_LENGTH else "", True, False)
+
+
+# The characters that XML does not allow: everything outside the ``Char`` production of XML 1.0. lxml refuses the
+# value of an XPath variable that holds one of them, so when ``aria-labelledby`` IDs were looked up as XPath variables
+# such an ID could not be looked up and was ignored. The index that replaced the lookups ignores the same IDs.
+_XML_INCOMPATIBLE_CHARACTER = re.compile(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+# The elements whose text is not text of the page: ``Selector.get_all_text`` leaves it out
+_TAGS_WITHOUT_TEXT = ("script", "style")
+
+
+class _LabelTexts:
+    """The labels that ``aria-labelledby`` IDs resolve to in one document.
+
+    Looking up each ID with a query of its own walks the whole document once per ID. Instead, the ``id`` attributes
+    of the document are collected in a single pass, which is made when the first ID has to be resolved, and each ID
+    is then found in that index.
+
+    The text of a label is the whole text of the element that carries the ID. Labels can be nested in each other,
+    and building the text of each of them reads the text of the inner ones again for every label around them.
+    ``is_next_page_label()`` therefore does not build texts. It reads a label one text node at a time into a
+    ``_LabelDigest``, stops at the text node that rules the label out, and keeps the digest of every element with an
+    ID that it has read, so that such an element is not read again as a part of the elements around it. No text
+    node of the document is read twice, in whatever order the labels are asked for, and no more is kept of an
+    element than the few text nodes that can make a next-page label of it.
+
+    An instance serves one ``Response.next_page_url()`` call: nothing is kept on the response.
+    """
+
+    __slots__ = ("_document", "_id_attributes", "_id_digests", "_element_digests")
+
+    def __init__(self, document: Selector) -> None:
+        self._document = document
+        # ID -> the ``id`` attributes with that value, in document order. Collected on first use.
+        self._id_attributes: Optional[dict[str, list[Selector]]] = None
+        # ID -> the digest of its label, for the IDs asked for so far
+        self._id_digests: dict[str, Optional[_LabelDigest]] = {}
+        # Element -> the digest of its text, for the elements read so far
+        self._element_digests: dict[Any, Optional[_LabelDigest]] = {}
+
+    def is_next_page_label(self, label_id_ref: str) -> bool:
+        """Tell whether the IDs of an ``aria-labelledby`` attribute resolve to the name of a next-page control.
+
+        The answer is the one that ``_is_next_page_label`` gives for the text that
+        ``Response._resolve_aria_labelledby`` resolves the IDs to.
+        """
+        label: Optional[_LabelDigest] = _NO_LABEL_TEXT
+        for element_id in label_id_ref.split():
+            if label is not None:
+                label = _join_digests(label, self._digest_of(element_id), " ")
+        return label is not None and _is_next_page_label(label.words)
+
+    def text_of(self, element_id: str) -> str:
+        """Return the text content of the element with the given ID, or an empty string if there is none.
+
+        When several elements carry the ID, the first one in document order that has text is used. An ID that is
+        not XML compatible is ignored, like an ID that no element carries.
+        """
+        for attribute in self._attributes_of(element_id):
+            # The parent of an attribute is the element that carries it
+            text = str(cast(Selector, attribute.parent).get_all_text(strip=True))
+            if text:
+                return text
+        return ""
+
+    def _attributes_of(self, element_id: str) -> Sequence[Selector]:
+        """Return the ``id`` attributes with the given value, in document order."""
+        if _XML_INCOMPATIBLE_CHARACTER.search(element_id):
+            return ()
+        if self._id_attributes is None:
+            self._id_attributes = {}
+            # The one pass over the document. No ID is part of the expression, or passed to it.
+            for attribute in self._document.xpath("//@id"):
+                self._id_attributes.setdefault(str(attribute), []).append(attribute)
+        return self._id_attributes.get(element_id, ())
+
+    def _digest_of(self, element_id: str) -> Optional[_LabelDigest]:
+        """Return the digest of the text that ``text_of`` returns for the ID."""
+        if element_id in self._id_digests:
+            return self._id_digests[element_id]
+        digest: Optional[_LabelDigest] = _NO_LABEL_TEXT
+        for attribute in self._attributes_of(element_id):
+            # The parent of an attribute is the element that carries it
+            element = attribute._root.getparent()
+            if element not in self._element_digests:
+                self._read(element)
+            digest = self._element_digests[element]
+            # The first element that has text is the one that counts
+            if digest != _NO_LABEL_TEXT:
+                break
+        self._id_digests[element_id] = digest
+        return digest
+
+    def _read(self, element: Any) -> None:
+        """Read the text of an element into ``_element_digests``.
+
+        The text is the one that ``Selector.get_all_text(strip=True)`` makes of the element: its text nodes in
+        document order, without those of ``<script>`` and ``<style>`` elements.
+
+        The elements with an ID that the reading goes through get a digest of their own on the way, and an element
+        that has one already is not read again: its digest is a part of what is read. The reading ends where the
+        innermost of the elements that are being read can no longer be a next-page label.
+        """
+        digests = self._element_digests
+        if element.tag in _TAGS_WITHOUT_TEXT:
+            digests[element] = _NO_LABEL_TEXT
+            return
+        # The elements that are being read (the innermost one last), and what has been read of each
+        reading, parts = [element], [_NO_LABEL_TEXT]
+        # The way down to the place of the reading, and the children that are still to visit of each element on it
+        path, children = [element], [iter(element)]
+        # What comes next in the text: an element that is read already, then a text node
+        part: Optional[_LabelDigest] = _NO_LABEL_TEXT
+        text = element.text
+        while True:
+            if text or part is not _NO_LABEL_TEXT:
+                label = _join_digests(_join_digests(parts[-1], part, "\n"), _digest_text_node(text), "\n")
+                if label is None:
+                    break
+                parts[-1] = label
+                part = _NO_LABEL_TEXT
+            node = next(children[-1], None)
+            if node is None:
+                # The element at the end of the way down has been read to its end
+                node = path.pop()
+                children.pop()
+                if node is reading[-1]:
+                    reading.pop()
+                    part = digests[node] = parts.pop()
+                    if not reading:
+                        return
+            elif node in digests:
+                part = digests[node]
+            elif isinstance(node.tag, str) and node.tag not in _TAGS_WITHOUT_TEXT:
+                path.append(node)
+                children.append(iter(node))
+                if node.get("id") is not None:
+                    reading.append(node)
+                    parts.append(_NO_LABEL_TEXT)
+                text = node.text
+                continue
+            # What follows a node is text of the element around it, also after a comment and after an element whose
+            # own text is left out
+            text = node.tail
+        # The innermost element is no next-page label, and neither are the elements around it that hold its text
+        for node in reading:
+            digests[node] = None
+
 
 # Common URL query/path patterns that indicate a numbered page.
 _PAGE_NUMBER_URL_PATTERNS = (
@@ -229,14 +496,21 @@ class Response(Selector):
 
         1. ``rel="next"`` on ``<link>``, ``<a>``, or ``<area>`` elements — multi-token
            and case-insensitive (e.g. ``rel="NEXT"``, ``rel="next archive"``).
-        2. Accessibility labels (``aria-label`` / ``aria-labelledby``) containing a
-           next-page keyword.
-        3. Link text matching a next-page keyword ("Next", "›", ">", "»", "next page",
-           "older", "newer").
+        2. Accessibility labels (``aria-label`` / ``aria-labelledby``) that are the name
+           of a next-page control (see below).
+        3. Link text that is the name of a next-page control.
         4. Numbered pagination URLs whose page number exceeds the current page's number.
 
         Within each priority level, the first candidate in document order wins.
         Candidates whose URL cannot be parsed are skipped.
+
+        An accessibility label or a link text is the name of a next-page control when
+        the whole of it is "next", "next page", "go to next page", "go to the next
+        page", "older" or "newer" (each of the last two optionally followed by "posts"
+        or "entries"), or one of the arrows "›", "»" and ">" on its own. Letter case,
+        extra whitespace, and punctuation or symbols around it (as in "Next »") are
+        ignored. A label or text that only contains one of these words, such as the
+        product title "Next Generation Toothbrush", is not a match.
 
         The method only *detects* — it does not navigate, issue network requests, or
         modify crawler state. Use :meth:`follow` to navigate to the returned URL.
@@ -281,26 +555,27 @@ class Response(Selector):
                     yield str(href)
 
     def _iter_aria_label_candidates(self):
-        """Yield href URLs from elements with a next-page aria-label/aria-labelledby.
+        """Yield href URLs from elements whose aria-label/aria-labelledby is a next-page label.
         Priority 2 signal.
 
         ``aria-label`` is used directly as the label text. ``aria-labelledby`` is an
-        ID reference whose referenced element's text content is resolved and used as
-        the label (per the ARIA spec).
+        ID reference whose referenced element's text content is the label (per the
+        ARIA spec). Both kinds of label are held to the same rule,
+        ``_is_next_page_label``.
         """
+        # The IDs of the document are indexed at most once, and no text of the document is read twice, however
+        # many links refer to a label and however the labels are nested. What is kept lasts for this call only.
+        label_texts = _LabelTexts(self)
         for element in self.css("a[aria-label], a[aria-labelledby], area[aria-label], area[aria-labelledby]"):
             aria_label = element.attrib.get("aria-label")
             if aria_label:
-                label_text = str(aria_label)
+                is_next_page = _is_next_page_label(str(aria_label))
             else:
                 labelledby = element.attrib.get("aria-labelledby")
                 if not labelledby:
                     continue
-                label_text = self._resolve_aria_labelledby(labelledby)
-            if not label_text:
-                continue
-            label_lower = label_text.lower()
-            if any(signal in label_lower for signal in _NEXT_PAGE_TEXT_SIGNALS):
+                is_next_page = label_texts.is_next_page_label(str(labelledby))
+            if is_next_page:
                 href = element.attrib.get("href")
                 if href:
                     yield str(href)
@@ -309,36 +584,29 @@ class Response(Selector):
         """Resolve aria-labelledby ID reference(s) to concatenated element text.
 
         ``aria-labelledby`` contains space-separated element IDs. Each referenced
-        element's text content is looked up and joined with spaces. An ID that cannot
-        be looked up is ignored, like an ID that matches no element.
+        element is found anywhere in the document, and the text content of the
+        elements is joined with spaces in the order of the IDs. When several elements
+        carry the same ID, the first one in document order that has text is used. An ID
+        that is not XML compatible is ignored, like an ID that matches no element.
+
+        ``next_page_url()`` judges this text without building it: see
+        ``_LabelTexts.is_next_page_label``.
+
+        :param label_id_ref: The value of the ``aria-labelledby`` attribute.
         """
-        parts: list[str] = []
-        for ref_id in str(label_id_ref).split():
-            ref_id = ref_id.strip()
-            if not ref_id:
-                continue
-            # Use XPath variable binding to avoid CSS injection in the ID reference.
-            try:
-                ref_elements = self.xpath("*[@id=$ref_id]", ref_id=ref_id)
-            except ValueError:
-                # lxml refuses a variable value that is not XML compatible (e.g. one holding a
-                # control character), so such an ID cannot be looked up; it is ignored.
-                continue
-            for ref_element in ref_elements:
-                text = str(ref_element.get_all_text(strip=True))
-                if text:
-                    parts.append(text)
-                    break
-        return " ".join(parts)
+        label_texts = _LabelTexts(self)
+        texts = (label_texts.text_of(ref_id) for ref_id in str(label_id_ref).split())
+        return " ".join(text for text in texts if text)
 
     def _iter_text_candidates(self):
-        """Yield href URLs from <a> elements whose text matches a next-page keyword.
-        Priority 3 signal."""
+        """Yield href URLs from <a> elements whose text is a next-page label.
+        Priority 3 signal.
+
+        The text of the link is held to the same rule as an accessibility label,
+        ``_is_next_page_label``.
+        """
         for element in self.css("a"):
-            text = str(element.get_all_text(strip=True)).lower()
-            if not text:
-                continue
-            if any(text == signal or text.startswith(signal + " ") for signal in _NEXT_PAGE_TEXT_SIGNALS):
+            if _is_next_page_label(str(element.get_all_text(strip=True))):
                 href = element.attrib.get("href")
                 if href:
                     yield str(href)
