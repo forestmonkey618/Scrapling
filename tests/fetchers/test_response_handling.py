@@ -1,3 +1,4 @@
+import sys
 import itertools
 from html import escape
 from unittest.mock import AsyncMock, Mock
@@ -1387,17 +1388,15 @@ class TestNextPageUrlNestedAriaLabelledby:
 
     @pytest.fixture
     def extracted(self, monkeypatch):
-        """The IDs of the elements whose text is extracted, in the order of extraction."""
+        """The IDs of the elements whose text is read, in the order of reading."""
         ids = []
-        get_all_text = Selector.get_all_text
+        read = custom._LabelTexts._read
 
-        def recording_get_all_text(selector, *args, **kwargs):
-            element_id = selector.attrib.get("id")
-            if element_id is not None:
-                ids.append(str(element_id))
-            return get_all_text(selector, *args, **kwargs)
+        def recording_read(label_texts, element):
+            ids.append(element.get("id"))
+            return read(label_texts, element)
 
-        monkeypatch.setattr(Selector, "get_all_text", recording_get_all_text)
+        monkeypatch.setattr(custom._LabelTexts, "_read", recording_read)
         return ids
 
     @staticmethod
@@ -2210,3 +2209,446 @@ class TestNextPageUrlLinkTextAccuracy:
         assert self._detect(self._grid(title), url=_GRID_URL + "?page=3") is None
         earlier_pages = '<nav><a href="/collections/all?page=1">1</a><a href="/collections/all?page=2">2</a></nav>'
         assert self._detect(self._grid(title), earlier_pages, url=_GRID_URL + "?page=3") is None
+
+
+_PARAGRAPHS = "".join(f"<p>Paragraph {number} of the article.</p>" for number in range(1, 41))
+_ARROWS = "<i>»</i>" * 40
+
+
+def _label(content: str) -> str:
+    return f'<div id="label">{content}</div>'
+
+
+def _labels(before: str, inside: str, after: str = "") -> str:
+    """A label with the ID "inner" inside a label with the ID "outer"."""
+    return f'<div id="outer">{before}<span id="inner">{inside}</span>{after}</div>'
+
+
+# Labels as markup: the IDs that a link refers to, the markup that carries the IDs, and whether the label that the
+# IDs resolve to is the name of a next-page control. A label is long, short, nested or made of several elements.
+LABELS_IN_MARKUP = [
+    pytest.param(ids, markup, is_next_page, id=name)
+    for name, ids, markup, is_next_page in [
+        # --- The text of one element ---
+        ("a name", "label", _label("Next page"), True),
+        ("a name in two elements", "label", _label("<b>Next</b> <i>page</i>"), True),
+        ("a name in depth", "label", _label("<b><i><u>Next</u></i></b><p>page</p>"), True),
+        ("the longest name", "label", _label("<b>Go</b><b>to</b><b>the</b><b>next</b><b>page</b>"), True),
+        ("one letter more", "label", _label("<b>Go</b><b>to</b><b>the</b><b>next</b><b>pages</b>"), False),
+        ("one digit more", "label", _label("Go to the next page<b>2</b>"), False),
+        ("a name and a half", "label", _label("<b>Next</b><b>page</b><b>next</b>"), False),
+        ("the start of a name", "label", _label("<b>Go to</b><b>the next</b>"), False),
+        ("the end of a name", "label", _label("<b>the next</b><b>page</b>"), False),
+        # --- Decoration: it does not count around a name, in any amount, and it does between the words ---
+        ("decoration around a name", "label", _label("<i>«</i><b>Next</b><i>»</i>"), True),
+        ("much decoration before a name", "label", _label(f"{_ARROWS}<b>Next page</b>"), True),
+        ("much decoration after a name", "label", _label(f"<b>Next page</b>{_ARROWS}"), True),
+        ("much decoration around a name", "label", _label(f"{_ARROWS}<b>Next</b>{_ARROWS}"), True),
+        ("decoration between the words", "label", _label("<b>Next</b><i>»</i><b>page</b>"), False),
+        ("much decoration between the words", "label", _label(f"<b>Next</b>{_ARROWS}<b>page</b>"), False),
+        # A label is not accepted for its start: what comes after much decoration still counts
+        ("a letter at the far end", "label", _label(f"<b>Next page</b>{_ARROWS}<b>x</b>"), False),
+        ("a digit at the far end", "label", _label(f"<b>Next page</b>{_ARROWS}7"), False),
+        ("a letter at the start", "label", _label(f"<b>x</b>{_ARROWS}<b>Next page</b>"), False),
+        # --- Arrows: one arrow on its own ---
+        ("an arrow", "label", _label("»"), True),
+        ("an arrow in depth", "label", _label("<b></b><i><u> » </u></i><b> </b>"), True),
+        ("two arrows", "label", _label("<i>»</i><i>»</i>"), False),
+        ("many arrows", "label", _label(_ARROWS), False),
+        ("two arrows in one text", "label", _label("»»"), False),
+        ("an arrow and a dash", "label", _label("<i>»</i><i>–</i>"), False),
+        ("a dash", "label", _label("<i>–</i>"), False),
+        ("a letter after many arrows", "label", _label(f"{_ARROWS}<b>x</b>"), False),
+        # --- No text, and text that is not text of the page ---
+        ("no text", "label", _label(""), False),
+        ("whitespace", "label", _label("<b> </b><i>\n</i>"), False),
+        ("a script", "label", '<script id="label">Next page</script>', False),
+        ("a style sheet", "label", '<style id="label">Next page</style>', False),
+        ("only a script", "label", _label("<script>Next page</script>"), False),
+        ("a script inside", "label", _label('Next<script>var more = "words";</script> page'), True),
+        ("text after a style sheet", "label", _label("<style>b { color: red }</style>Next page"), True),
+        ("text after a script", "label", _label("Next page<script>next()</script>s"), False),
+        # --- Much text ---
+        ("an article", "label", _label(_PARAGRAPHS), False),
+        ("a name, then an article", "label", _label(f"<h2>Next page</h2>{_PARAGRAPHS}"), False),
+        ("an article, then a name", "label", _label(f"{_PARAGRAPHS}<b>Next page</b>"), False),
+        # --- Labels inside each other ---
+        ("around a name", "outer", _labels("", "Next page"), True),
+        ("a name inside", "inner", _labels("", "Next page"), True),
+        ("a longer name around", "outer", _labels("Go to the ", "next page"), True),
+        ("a shorter name inside", "inner", _labels("Go to the ", "next page"), True),
+        ("a name around a word", "outer", _labels("Next ", "page"), True),
+        ("a word inside a name", "inner", _labels("Next ", "page"), False),
+        ("more text around a name", "outer", _labels("Previous or ", "next page"), False),
+        ("a name inside more text", "inner", _labels("Previous or ", "next page"), True),
+        ("an article around a name", "outer", _labels("", "Next page", _PARAGRAPHS), False),
+        ("a name inside an article", "inner", _labels(_PARAGRAPHS, "Next page"), True),
+        ("an article inside an article", "inner", _labels(_PARAGRAPHS, _PARAGRAPHS), False),
+        ("decoration around a name inside", "outer", _labels("» ", "Next page", " «"), True),
+        ("an arrow around nothing", "outer", _labels("<i>»</i>", ""), True),
+        ("an arrow around an arrow", "outer", _labels("<i>»</i>", "»"), False),
+        ("decoration at the start of the label inside", "outer", _labels("Next ", "<i>»</i><b>page</b>"), False),
+        ("decoration at the end of the label inside", "outer", _labels("", "<b>Next</b><i>»</i>", " page"), False),
+        ("decoration at the ends of a name inside", "outer", _labels("", "<i>«</i><b>Next</b><i>»</i>"), True),
+        # --- Several IDs: their texts make one label ---
+        ("a name from two IDs", "first second", '<b id="first">Next</b><b id="second">page</b>', True),
+        ("the IDs in the other order", "second first", '<b id="first">Next</b><b id="second">page</b>', False),
+        ("an ID twice", "first first", '<b id="first">Next</b>', False),
+        ("an ID of no element", "first missing", '<b id="first">Next</b>', True),
+        ("an arrow after a name", "first second", '<b id="first">Next</b><b id="second">»</b>', True),
+        ("an arrow before a name", "second first", '<b id="first">Next</b><b id="second">»</b>', True),
+        ("an arrow twice", "second second", '<b id="second">»</b>', False),
+        ("an arrow and no element", "second missing", '<b id="second">»</b>', True),
+        (
+            "an arrow between two words",
+            "first second third",
+            '<b id="first">Next</b><i id="second">»</i><b id="third">page</b>',
+            False,
+        ),
+        ("a name and an article", "first label", '<b id="first">Next page</b>' + _label(_PARAGRAPHS), False),
+        ("an article and a name", "label first", '<b id="first">Next page</b>' + _label(_PARAGRAPHS), False),
+        ("inside, then around", "inner outer", _labels("Next ", "page"), False),
+        (
+            "a name with a label inside another",
+            "first inner",
+            '<b id="first">Go to the</b>' + _labels("or ", "next page"),
+            True,
+        ),
+        # --- Several elements with one ID: the first one that has text ---
+        ("an article first", "label", _label("") + _label(_PARAGRAPHS) + _label("Next page"), False),
+        ("a name first", "label", _label(" ") + _label("Next page") + _label(_PARAGRAPHS), True),
+        ("a dash first", "label", _label("<script>x</script>") + _label("–") + _label("Next page"), False),
+        ("the outer one first", "label", _label("Next " + _label("page")), True),
+    ]
+]
+
+
+class TestNextPageUrlLabelReading:
+    """Response.next_page_url() reads the text of the page once for its aria-labelledby labels.
+
+    The text of a label used to be built whole for every ID, so the text of a label was read again for every label
+    around it: a page of labels nested in each other took time by the square of their number, and more. A label is
+    now read only as far as the label rule needs it, and no text node is read twice. The answers are the ones that
+    the rule gives for the whole text of each label.
+    """
+
+    _make_response = staticmethod(TestNextPageUrl._make_response)
+
+    @staticmethod
+    def _link(ids: str, href: str = "/list?page=2") -> str:
+        # The link text is not a next-page keyword, so the link can only be found through its label
+        return f'<a aria-labelledby="{ids}" href="{href}">go</a>'
+
+    @classmethod
+    def _response(cls, *body: str) -> Response:
+        return cls._make_response(_BODY_PAGE.format(links="".join(body)), url=_PLAIN_URL)
+
+    @classmethod
+    def _labels_in_each_other(cls, count: int, text: str = "w{number} ", innermost: str = "") -> str:
+        """As many labels, each around the next one and each with a text of its own before it."""
+        opened = "".join(f'<div id="label-{number}">' + text.format(number=number) for number in range(count))
+        return opened + innermost + "</div>" * count
+
+    @classmethod
+    def _links_to_labels(cls, count: int, innermost_first: bool = False, href: str = "/item/{number}") -> str:
+        """A link to each of the labels, from the outermost one to the innermost one or the other way."""
+        numbers = reversed(range(count)) if innermost_first else range(count)
+        return "".join(cls._link(f"label-{number}", href.format(number=number)) for number in numbers)
+
+    @pytest.fixture
+    def text_nodes_read(self, monkeypatch):
+        """The text nodes that are read for the labels, in the order of reading."""
+        read = []
+        digest_text_node = custom._digest_text_node
+
+        def recording_digest_text_node(text):
+            if text and text.strip():
+                read.append(text.strip())
+            return digest_text_node(text)
+
+        monkeypatch.setattr(custom, "_digest_text_node", recording_digest_text_node)
+        return read
+
+    @pytest.fixture
+    def elements_read(self, monkeypatch):
+        """The IDs of the elements that a reading starts at, in the order of reading."""
+        ids = []
+        read = custom._LabelTexts._read
+
+        def recording_read(label_texts, element):
+            ids.append(element.get("id"))
+            return read(label_texts, element)
+
+        monkeypatch.setattr(custom._LabelTexts, "_read", recording_read)
+        return ids
+
+    @staticmethod
+    def _calls_made_by(function) -> int:
+        """The number of calls of functions, Python and C ones, that are made while the function runs."""
+        calls = 0
+
+        def count(frame, event, argument):
+            nonlocal calls
+            if event in ("call", "c_call"):
+                calls += 1
+
+        profile = sys.getprofile()
+        sys.setprofile(count)
+        try:
+            function()
+        finally:
+            sys.setprofile(profile)
+        return calls
+
+    # --- The answers are the ones that the label rule gives for the whole text of a label ---
+
+    @pytest.mark.parametrize("ids,markup,is_next_page", LABELS_IN_MARKUP)
+    def test_label_is_judged_as_its_whole_text_is(self, ids, markup, is_next_page):
+        response = self._response(markup, self._link(ids))
+        assert custom._is_next_page_label(response._resolve_aria_labelledby(ids)) is is_next_page
+        assert response.next_page_url() == ("https://example.com/list?page=2" if is_next_page else None)
+
+    @pytest.mark.parametrize("ids,markup,is_next_page", LABELS_IN_MARKUP)
+    def test_label_is_judged_the_same_after_the_other_labels_of_the_page(self, ids, markup, is_next_page):
+        # Every ID of the page is asked for before, one by one, in document order and against it: a label is then
+        # made of what was read before
+        response = self._response(markup, self._link(ids))
+        other_ids = [str(element_id) for element_id in response.xpath("//@id")]
+        for earlier in (other_ids, other_ids[::-1]):
+            label_texts = custom._LabelTexts(response)
+            for element_id in earlier:
+                label_texts.is_next_page_label(element_id)
+            assert label_texts.is_next_page_label(ids) is is_next_page
+
+    @pytest.mark.parametrize("keep_comments", [False, True])
+    def test_text_around_a_comment_is_read_as_the_parser_keeps_it(self, keep_comments):
+        # Without the comments, the parser makes one text node of the text around a comment
+        body = (
+            '<span id="first">Go to the<!-- very -->next page</span>'
+            '<span id="second">Go to the <!-- very --> next page</span>'
+        )
+        links = self._link("first", "/first") + self._link("second", "/second")
+        response = Response(
+            url=_PLAIN_URL,
+            content=_BODY_PAGE.format(links=body + links),
+            status=200,
+            reason="OK",
+            cookies={},
+            headers={},
+            request_headers={},
+            keep_comments=keep_comments,
+        )
+        whole_texts = [response._resolve_aria_labelledby(element_id) for element_id in ("first", "second")]
+        if keep_comments:
+            assert whole_texts == ["Go to the\nnext page", "Go to the\nnext page"]
+        else:
+            assert whole_texts == ["Go to thenext page", "Go to the  next page"]
+        assert response.next_page_url() == f"https://example.com/{'first' if keep_comments else 'second'}"
+
+    def test_labels_made_of_any_three_texts_are_judged_as_their_whole_texts_are(self):
+        # Names, parts of names, arrows, other decoration and other text, in every combination: before, inside and
+        # after a label that is nested in another one
+        texts = ["", "Next", "page", "next page", "Go to the", "»", ">", "–", "x"]
+        references = ["outer", "inner", "other", "inner outer", "other inner", "other outer", "outer other inner"]
+        disagreements = []
+        for before, inside, after in itertools.product(texts, repeat=3):
+            response = self._response(
+                f'<div id="outer"><b>{escape(before)}</b><span id="inner"><i>{escape(inside)}</i></span>'
+                f'<b>{escape(after)}</b></div><p id="other">{escape(after)}</p>'
+            )
+            by_whole_text = [custom._is_next_page_label(response._resolve_aria_labelledby(ids)) for ids in references]
+            # ... in whichever order the labels are asked for
+            for order in (references, references[::-1]):
+                label_texts = custom._LabelTexts(response)
+                answers = {ids: label_texts.is_next_page_label(ids) for ids in order}
+                if [answers[ids] for ids in references] != by_whole_text:
+                    disagreements.append((before, inside, after, order[0]))
+        assert disagreements == []
+
+    def test_no_label_is_longer_than_the_longest_phrase(self):
+        # The reading of a label stops at more letters and digits than this: no label that is accepted has more
+        assert custom._NEXT_PAGE_LABEL_LETTERS == len("gotothenextpage")
+        for (label,) in (accepted.values for accepted in NEXT_PAGE_LABELS):
+            assert custom._is_next_page_label(label)
+            assert len(custom._LETTER_OR_DIGIT.findall(label)) <= custom._NEXT_PAGE_LABEL_LETTERS
+        # ... and a label without letters or digits is not longer than an arrow
+        assert custom._NEXT_PAGE_LABEL_ARROW_LENGTH == 1
+        assert all(len(arrow) == 1 for arrow in custom._NEXT_PAGE_LABEL_ARROWS)
+
+    def test_text_of_a_label_is_still_resolved_whole(self):
+        # Response._resolve_aria_labelledby() gives the text that the rule is about, however long it is
+        words = '<p id="words"><b>Go</b><b>to</b><b>the</b><b>next</b><b>pages</b></p>'
+        nested = '<div id="outer">Previous or <span id="inner">next page</span><script>next()</script> »</div>'
+        response = self._response(
+            words, nested, f'<div id="article">{_PARAGRAPHS}</div>', f"<p id='arrows'>{_ARROWS}</p>"
+        )
+        assert response._resolve_aria_labelledby("words") == "Go\nto\nthe\nnext\npages"
+        assert response._resolve_aria_labelledby("outer inner") == "Previous or\nnext page\n» next page"
+        article = "\n".join(f"Paragraph {number} of the article." for number in range(1, 41))
+        assert response._resolve_aria_labelledby("article") == article
+        assert (
+            response._resolve_aria_labelledby("arrows inner article") == "\n".join("»" * 40) + " next page " + article
+        )
+
+    # --- Labels inside each other: no text node is read twice ---
+
+    @pytest.mark.parametrize("innermost_first", [False, True])
+    @pytest.mark.parametrize("count", [1, 12, 300])
+    def test_text_of_labels_inside_each_other_is_read_once(self, text_nodes_read, count, innermost_first):
+        labels = self._labels_in_each_other(count)
+        response = self._response(labels, self._links_to_labels(count, innermost_first))
+        assert response.next_page_url() is None
+        # Each label holds the texts of the labels inside it, and each text was read one time
+        texts = [f"w{number}" for number in range(count)]
+        assert text_nodes_read == (texts[::-1] if innermost_first else texts)
+
+    @pytest.mark.parametrize("innermost_first", [False, True])
+    def test_decoration_of_labels_inside_each_other_is_read_once(self, text_nodes_read, innermost_first):
+        # Such labels have to be read to their end: a letter may follow
+        labels = self._labels_in_each_other(300, text="<i>»</i>", innermost="<b>Next page</b>")
+        response = self._response(labels, self._links_to_labels(300, innermost_first))
+        assert response.next_page_url() == f"https://example.com/item/{299 if innermost_first else 0}"
+        del text_nodes_read[:]
+        # Every label is a next-page label, so with links to another site every one of them is judged
+        elsewhere = self._links_to_labels(300, innermost_first, "https://other.example/item/{number}")
+        assert self._response(labels, elsewhere).next_page_url() is None
+        assert sorted(text_nodes_read) == ["Next page"] + ["»"] * 300
+
+    def test_label_inside_a_label_that_was_read_is_not_read_again(self, elements_read, text_nodes_read):
+        labels = '<div id="outer">Go to the <span id="inner">next page</span></div>'
+        links = self._link("outer", "https://other.example/list") + self._link("inner")
+        assert self._response(labels, links).next_page_url() == "https://example.com/list?page=2"
+        # The inner label was read as a part of the outer one
+        assert elements_read == ["outer"]
+        assert text_nodes_read == ["Go to the", "next page"]
+
+    def test_label_that_was_read_is_not_read_again_inside_another_label(self, elements_read, text_nodes_read):
+        labels = '<div id="outer">Go to the <span id="inner">next page</span></div>'
+        links = self._link("inner", "https://other.example/list") + self._link("outer")
+        assert self._response(labels, links).next_page_url() == "https://example.com/list?page=2"
+        assert elements_read == ["inner", "outer"]
+        # The outer label was made of its own text and of what was read of the inner one
+        assert text_nodes_read == ["next page", "Go to the"]
+
+    def test_element_without_an_id_of_its_own_is_read_with_the_label_around_it(self, elements_read, text_nodes_read):
+        labels = '<div id="outer"><p><b>Go</b> to <i>the</i></p><p><span id="inner"><u>next</u> page</span></p></div>'
+        assert self._response(labels, self._link("outer"), self._link("inner")).next_page_url() == (
+            "https://example.com/list?page=2"
+        )
+        assert elements_read == ["outer"]
+        assert text_nodes_read == ["Go", "to", "the", "next", "page"]
+
+    # --- A label is read as far as the label rule needs it ---
+
+    def test_reading_stops_at_the_text_node_that_rules_the_label_out(self, text_nodes_read):
+        items = "".join(f"<li>No. {number}</li>" for number in range(10, 510))
+        assert self._response(f'<ul id="label">{items}</ul>', self._link("label")).next_page_url() is None
+        # With "No. 13" the label holds one letter or digit more than the longest name
+        assert text_nodes_read == ["No. 10", "No. 11", "No. 12", "No. 13"]
+
+    def test_reading_stops_at_a_text_node_that_is_longer_than_a_name(self, text_nodes_read):
+        # By one letter
+        label = f'<div id="label"><b>Go to the next pages</b>{_PARAGRAPHS}</div>'
+        assert self._response(label, self._link("label")).next_page_url() is None
+        assert text_nodes_read == ["Go to the next pages"]
+        del text_nodes_read[:]
+        # ... and the longest name is read, with what follows it
+        label = f'<div id="label"><b>Go to the next page</b>{_PARAGRAPHS}</div>'
+        assert self._response(label, self._link("label")).next_page_url() is None
+        assert text_nodes_read == ["Go to the next page", "Paragraph 1 of the article."]
+
+    def test_reading_stops_at_decoration_between_words(self, text_nodes_read):
+        label = f'<p id="label"><b>Next</b><i>»</i><b>page</b>{_PARAGRAPHS}</p>'
+        assert self._response(label, self._link("label")).next_page_url() is None
+        assert text_nodes_read == ["Next", "»", "page"]
+
+    @pytest.mark.parametrize("last,is_next_page", [("", True), ("<i>«</i>", True), ("<b>x</b>", False), ("7", False)])
+    def test_label_that_may_be_a_name_is_read_to_its_end(self, text_nodes_read, last, is_next_page):
+        # Decoration does not rule a label out, and a label is not accepted before all of it was read
+        label = f'<p id="label"><b>Next page</b>{_ARROWS * 10}{last}</p>'
+        expected = "https://example.com/list?page=2" if is_next_page else None
+        assert self._response(label, self._link("label")).next_page_url() == expected
+        assert len(text_nodes_read) == 1 + 400 + bool(last)
+
+    def test_label_after_the_place_where_a_reading_stopped_is_read_when_it_is_asked_for(
+        self, elements_read, text_nodes_read
+    ):
+        labels = f'<div id="outer">{_PARAGRAPHS}<span id="inner">Next page</span></div>'
+        assert self._response(labels, self._link("outer", "/outer"), self._link("inner")).next_page_url() == (
+            "https://example.com/list?page=2"
+        )
+        assert elements_read == ["outer", "inner"]
+        assert text_nodes_read == ["Paragraph 1 of the article.", "Next page"]
+
+    def test_text_of_scripts_and_style_sheets_is_not_read(self, text_nodes_read):
+        label = '<span id="label">Next<script>var more = "words";</script><style>b { color: red }</style> page</span>'
+        assert self._response(label, self._link("label")).next_page_url() == "https://example.com/list?page=2"
+        assert text_nodes_read == ["Next", "page"]
+        del text_nodes_read[:]
+        assert self._response('<script id="label">Next page</script>', self._link("label")).next_page_url() is None
+        assert text_nodes_read == []
+
+    def test_label_that_no_link_refers_to_is_not_read(self, elements_read, text_nodes_read):
+        labels = '<span id="unused">Unused</span><div id="outer">Menu <span id="inner">Next page</span></div>'
+        assert self._response(labels, self._link("inner")).next_page_url() == "https://example.com/list?page=2"
+        assert elements_read == ["inner"]
+        assert text_nodes_read == ["Next page"]
+
+    # --- What is kept of a label does not grow with the label ---
+
+    def test_no_more_is_kept_of_a_label_than_its_words(self):
+        decorated = self._labels_in_each_other(200, text="<i>»</i><i>«</i>", innermost="<b>Next</b> <b>page</b>")
+        others = {"article": _PARAGRAPHS, "arrows": _ARROWS, "line": "–" * 500}
+        response = self._response(decorated, *(f'<div id="{name}">{text}</div>' for name, text in others.items()))
+        label_texts = custom._LabelTexts(response)
+        ids = [f"label-{number}" for number in range(200)]
+        assert all(label_texts.is_next_page_label(element_id) for element_id in ids)
+        assert not any(label_texts.is_next_page_label(element_id) for element_id in others)
+        # The outermost label holds 402 text nodes. Of each label, the two that make a name of it are kept ...
+        kept = label_texts._element_digests
+        assert len(kept) == 203
+        assert {digest and digest.words for digest in kept.values()} == {"Next\npage", None, ""}
+        # ... once for all the labels
+        words = [digest.words for digest in kept.values() if digest and digest.letters]
+        assert len(words) == 200 and all(text is words[0] for text in words)
+
+    def test_nothing_is_kept_of_the_labels_between_calls(self, text_nodes_read):
+        response = self._response(self._labels_in_each_other(12), self._links_to_labels(12))
+        assert response.next_page_url() is None
+        assert response.next_page_url() is None
+        assert text_nodes_read == [f"w{number}" for number in range(12)] * 2
+
+    # --- The work grows with the number of labels, not with its square ---
+
+    @pytest.mark.parametrize(
+        "text,innermost",
+        [("w{number} ", ""), ("<i>»</i>", "<b>x</b>"), ("<br><br><br>", ""), ("<br><br><br>", "Next page")],
+        ids=["words", "decoration", "no text", "one name"],
+    )
+    @pytest.mark.parametrize("innermost_first", [False, True])
+    def test_work_grows_in_step_with_the_number_of_labels_inside_each_other(self, text, innermost, innermost_first):
+        def calls(count: int) -> int:
+            labels = self._labels_in_each_other(count, text, innermost)
+            # Every label is judged: no link leads to a page
+            response = self._response(labels, self._links_to_labels(count, innermost_first, "#item-{number}"))
+            # The first call fills the caches of the selectors
+            assert response.next_page_url() is None
+            return self._calls_made_by(response.next_page_url)
+
+        # Eight times the labels take eight times the calls. By the square of their number, it is sixty-four times
+        assert calls(400) < 12 * calls(50)
+
+    def test_elements_that_share_an_id_are_gone_through_once_for_all_the_links(self, monkeypatch):
+        looked_up = []
+        attributes_of = custom._LabelTexts._attributes_of
+
+        def recording_attributes_of(label_texts, element_id):
+            looked_up.append(element_id)
+            return attributes_of(label_texts, element_id)
+
+        monkeypatch.setattr(custom._LabelTexts, "_attributes_of", recording_attributes_of)
+        # None of the elements has text, so the last one of them is reached
+        elements = '<span id="label"></span>' * 50 + '<span id="other">Menu</span>'
+        links = self._link("label") * 50 + self._link("other label") * 50
+        assert self._response(elements, links).next_page_url() is None
+        assert looked_up == ["label", "other"]
