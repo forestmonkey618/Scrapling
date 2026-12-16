@@ -1,17 +1,22 @@
-"""Tests for automatic pagination: the rules of a traversal."""
+"""Tests for automatic pagination: the rules of a traversal, and `paginate()` of the static sessions."""
 
 import asyncio
 import gc
 import threading
+import time
 import warnings
 import weakref
 from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 import pytest
+from curl_cffi.curl import CurlError
 
-from scrapling.engines.toolbelt import pagination
+from scrapling.engines.static import FetcherSession
+from scrapling.engines.toolbelt import ProxyRotator, pagination
 from scrapling.engines.toolbelt.custom import Response
 from scrapling.engines.toolbelt.pagination import AsyncPaginator, Paginator
 
@@ -1671,3 +1676,859 @@ class TestRequestOptions:
         driver.next(paginator)
         assert [options for _, options in site.requests] == [{"timeout": 5}, {"timeout": 77}, {"timeout": 5}]
         assert later == {"timeout": 99}
+
+
+# ---------------------------------------------------------------------------------------------------------
+# `paginate()` of the static sessions, against websites on local ports
+# ---------------------------------------------------------------------------------------------------------
+
+
+class LocalSite:
+    """A website on a local port. It answers from `routes` and records every request it receives.
+
+    `routes` maps a path (with its query string) to the HTML of a page, or to a ``(status, html)`` or
+    ``(status, html, headers)`` tuple; `fallback` answers the other paths, and what is left is a 404.
+    HTML given as text is sent as UTF-8 and declared as such; HTML given as bytes is sent without a charset.
+    """
+
+    def __init__(self):
+        site = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                site.requests.append((self.path, {name.lower(): value for name, value in self.headers.items()}))
+                gate = site.gates.get(self.path)
+                if gate is not None:
+                    site.arrived.set()
+                    gate.wait(20)
+
+                answer = site.routes.get(self.path)
+                if answer is None and site.fallback is not None:
+                    answer = site.fallback(self.path)
+                if answer is None:
+                    answer = (404, "<html><body><h1>Not found</h1></body></html>")
+                if isinstance(answer, (str, bytes)):
+                    answer = (200, answer)
+                status, body, *headers = answer
+                declared = isinstance(body, str)
+                payload = body.encode() if declared else body
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "text/html; charset=utf-8" if declared else "text/html")
+                    self.send_header("Content-Length", str(len(payload)))
+                    for name, value in (headers[0] if headers else {}).items():
+                        self.send_header(name, value)
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except OSError:
+                    pass  # The client went away, as it does when a request is cancelled
+
+            def log_message(self, *args):
+                pass
+
+        self.routes = {}
+        self.fallback = None
+        self.requests = []  # The (path, headers) of every request, in order. Header names are in lower case
+        self.gates = {}  # A request for one of these paths is answered when its event is set
+        self.arrived = threading.Event()  # Set when a request for one of those paths has come in
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.origin = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def paths(self):
+        return [path for path, _ in self.requests]
+
+    def wait_for_requests(self, count, seconds=10):
+        """Wait until `count` requests have come in: the website can note a request after the client gave it up."""
+        deadline = time.monotonic() + seconds
+        while len(self.requests) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def hold(self, path):
+        """Keep the answer to `path` back until the returned event is set."""
+        self.gates[path] = threading.Event()
+        return self.gates[path]
+
+    def reset(self):
+        for gate in self.gates.values():
+            gate.set()
+        self.routes, self.fallback, self.requests, self.gates = {}, None, [], {}
+        self.arrived = threading.Event()
+
+    def close(self):
+        self.reset()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture(scope="module")
+def local_sites():
+    sites = LocalSite(), LocalSite()
+    yield sites
+    for site in sites:
+        site.close()
+
+
+@pytest.fixture
+def shop(local_sites):
+    """The website that is paginated."""
+    local_sites[0].reset()
+    return local_sites[0]
+
+
+@pytest.fixture
+def elsewhere(local_sites):
+    """Another website: the same host on another port, which makes it another origin."""
+    local_sites[1].reset()
+    return local_sites[1]
+
+
+@contextmanager
+def open_session(driver, **options):
+    """A `FetcherSession` of the driver's flavour, open for the length of the block."""
+    manager = FetcherSession(**options)
+    if driver.loop is None:
+        with manager as session:
+            yield session
+    else:
+        session = driver.loop.run_until_complete(manager.__aenter__())
+        try:
+            yield session
+        finally:
+            driver.loop.run_until_complete(manager.__aexit__(None, None, None))
+
+
+def listing(count, path="/list"):
+    """The routes of a listing of `count` pages: `<path>?page=1` and so on, each with a "Next" link."""
+    routes = {}
+    for number in range(1, count + 1):
+        links = [(f"{path}?page={number + 1}", "Next")] if number < count else []
+        routes[f"{path}?page={number}"] = html(f"Page {number}", *links)
+    return routes
+
+
+def endless_listing(path):
+    if not path.startswith("/list?page="):
+        return None
+    number = int(path.rpartition("=")[2])
+    return html(f"Page {number}", (f"/list?page={number + 1}", "Next"))
+
+
+SECRETS = {"Authorization": "Bearer secret-token", "X-Api-Key": "secret-key"}
+
+
+class TestSessionPagination:
+    """`paginate()` of a synchronous and of an asynchronous `FetcherSession`, with real requests."""
+
+    def test_the_pages_of_a_listing_are_fetched_in_order(self, driver, shop):
+        shop.routes.update(listing(3))
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1")
+            assert type(paginator) is (Paginator if driver.mode == "sync" else AsyncPaginator)
+            pages = driver.pages(paginator)
+
+        assert [page.url for page in pages] == [f"{shop.origin}/list?page={n}" for n in (1, 2, 3)]
+        assert [page.status for page in pages] == [200, 200, 200]
+        assert [page.css("h1::text").get() for page in pages] == ["Page 1", "Page 2", "Page 3"]
+        assert shop.paths == ["/list?page=1", "/list?page=2", "/list?page=3"]
+        assert paginator.stop_reason == "no_next_page"
+        assert paginator.last_response is pages[-1]
+
+    def test_nothing_is_requested_before_the_iteration_starts(self, driver, shop):
+        shop.routes.update(listing(3))
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1")
+            assert shop.requests == []
+            assert driver.next(paginator).url == shop.origin + "/list?page=1"
+            assert shop.paths == ["/list?page=1"]
+            assert driver.next(paginator).url == shop.origin + "/list?page=2"
+            assert shop.paths == ["/list?page=1", "/list?page=2"]
+
+    def test_ten_pages_are_requested_by_default(self, driver, shop):
+        shop.fallback = endless_listing
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1")
+            pages = driver.pages(paginator)
+        assert len(pages) == 10
+        assert shop.paths == [f"/list?page={n}" for n in range(1, 11)]
+        assert paginator.stop_reason == "page_limit"
+
+    def test_a_custom_limit_bounds_the_requests(self, driver, shop):
+        shop.fallback = endless_listing
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1", page_limit=3)
+            assert len(driver.pages(paginator)) == 3
+        assert shop.paths == ["/list?page=1", "/list?page=2", "/list?page=3"]
+        assert paginator.stop_reason == "page_limit"
+
+    @pytest.mark.parametrize(
+        "options,error",
+        [
+            ({"page_limit": 0}, ValueError),
+            ({"page_limit": -3}, ValueError),
+            ({"page_limit": 2.5}, TypeError),
+            ({"page_limit": None}, TypeError),
+            ({"page_limit": float("inf")}, TypeError),
+            ({"page_delay": -1}, ValueError),
+            ({"page_delay": float("nan")}, ValueError),
+            ({"page_delay": float("inf")}, ValueError),
+            ({"page_delay": None}, TypeError),
+            ({"next_url": "a.next"}, TypeError),
+            ({"next_url": async_next_url}, TypeError),
+            ({"detect_duplicate_content": None}, TypeError),
+            ({"follow_redirects": True}, ValueError),
+            ({"follow_redirects": "safe"}, ValueError),
+            ({"follow_redirects": "all"}, ValueError),
+            ({"follow_redirects": "obeycode"}, ValueError),
+            ({"follow_redirects": "firstonly"}, ValueError),
+            ({"follow_redirects": 1}, ValueError),
+            ({"follow_redirects": 0}, ValueError),
+            ({"max_redirects": 5}, ValueError),
+            ({"max_redirects": 0}, ValueError),
+            ({"max_redirects": -1}, ValueError),
+            ({"allow_redirects": True}, TypeError),
+            ({"allow_redirects": False}, TypeError),
+            ({"data": {"page": 2}}, TypeError),
+            ({"json": {"page": 2}}, TypeError),
+            ({"referer": "https://example.org/"}, TypeError),
+            ({"quote": False}, TypeError),
+            ({"stream": True}, TypeError),
+            ({"proxy_rotator": ProxyRotator(["http://127.0.0.1:9"])}, TypeError),
+            ({"selector_config": {"adaptive_domain": "example.org"}}, ValueError),
+        ],
+    )
+    def test_a_configuration_that_cannot_be_used_is_refused_before_any_request(self, driver, shop, options, error):
+        shop.routes.update(listing(3))
+        with open_session(driver) as session:
+            with pytest.raises(error):
+                session.paginate(shop.origin + "/list?page=1", **options)
+            assert shop.requests == []
+            # The session is as usable as before
+            assert driver.wait(session.get(shop.origin + "/list?page=1")).status == 200
+
+    @pytest.mark.parametrize(
+        "url", ["/list?page=1", "ftp://127.0.0.1/list", "http://user:secret@127.0.0.1/list", "http://127.0.0.1/a list"]
+    )
+    def test_a_start_url_that_cannot_be_used_is_refused_before_any_request(self, driver, shop, url):
+        with open_session(driver) as session:
+            with pytest.raises(ValueError, match="cannot start from this URL"):
+                session.paginate(url)
+        assert shop.requests == []
+
+    def test_adaptive_domain_of_the_session_is_refused_before_any_request(self, driver, shop):
+        """With `adaptive_domain`, a response does not report the URL it came from, so no page can be checked."""
+        shop.routes.update(listing(3))
+        with open_session(driver, selector_config={"adaptive_domain": "example.org"}) as session:
+            with pytest.raises(ValueError, match="adaptive_domain"):
+                session.paginate(shop.origin + "/list?page=1")
+            with pytest.raises(ValueError, match="adaptive_domain"):
+                session.paginate(shop.origin + "/list?page=1", selector_config={"adaptive_domain": "example.org"})
+        assert shop.requests == []
+
+    def test_a_selector_config_of_the_call_stands_in_for_the_one_of_the_session(self, driver, shop):
+        """As with `get()`, the configuration of the call is used instead of the session's, not on top of it."""
+        shop.routes.update(listing(2))
+        with open_session(driver, selector_config={"adaptive_domain": "example.org"}) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1", selector_config={"keep_comments": True})
+            pages = driver.pages(paginator)
+        assert [page.url for page in pages] == [shop.origin + "/list?page=1", shop.origin + "/list?page=2"]
+        assert paginator.stop_reason == "no_next_page"
+
+    def test_the_fallback_encoding_is_used_for_every_page(self, driver, shop):
+        """`default_encoding` is the one request option that `get()` documents without naming it in its signature."""
+        for number, link in ((1, '<a href="/list?page=2">Next</a>'), (2, "")):
+            page = f"<html><body><h1>\u30da\u30fc\u30b8 {number}</h1>{link}</body></html>"
+            shop.routes[f"/list?page={number}"] = page.encode("shift_jis")
+
+        with open_session(driver) as session:
+            decoded = driver.pages(session.paginate(shop.origin + "/list?page=1", default_encoding="shift_jis"))
+            garbled = driver.pages(session.paginate(shop.origin + "/list?page=1"))
+
+        assert [page.css("h1::text").get() for page in decoded] == ["\u30da\u30fc\u30b8 1", "\u30da\u30fc\u30b8 2"]
+        assert [page.encoding for page in decoded] == ["shift_jis", "shift_jis"]
+        assert len(garbled) == 2
+        assert "\u30da\u30fc\u30b8" not in garbled[0].css("h1::text").get()
+
+    def test_the_other_selector_options_are_kept(self, driver, shop):
+        shop.routes["/list?page=1"] = "<html><body><h1>Page 1</h1><!-- a comment --></body></html>"
+        with open_session(driver, selector_config={"keep_comments": True}) as session:
+            kept = driver.pages(session.paginate(shop.origin + "/list?page=1"))
+            dropped = driver.pages(
+                session.paginate(shop.origin + "/list?page=1", selector_config={"keep_comments": False})
+            )
+        assert "a comment" in kept[0].html_content
+        assert "a comment" not in dropped[0].html_content
+
+    def test_follow_redirects_false_and_none_are_accepted(self, driver, shop):
+        shop.routes.update(listing(2))
+        with open_session(driver) as session:
+            for value in (False, None):
+                shop.requests.clear()
+                paginator = session.paginate(shop.origin + "/list?page=1", follow_redirects=value, max_redirects=None)
+                assert len(driver.pages(paginator)) == 2
+                assert paginator.stop_reason == "no_next_page"
+
+
+class TestSessionRedirects:
+    """No pagination request follows a redirect, whatever the session and the caller ask for."""
+
+    SESSION_SETTINGS = [None, True, "safe", "all", "obeycode", "firstonly", "ALL"]
+
+    def session_options(self, follow_redirects):
+        return {} if follow_redirects is None else {"follow_redirects": follow_redirects}
+
+    @pytest.mark.parametrize("follow_redirects", SESSION_SETTINGS)
+    @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+    def test_a_redirect_to_another_origin_is_not_followed(self, driver, shop, elsewhere, follow_redirects, status):
+        """The other origin receives no request at all, so none of the headers or cookies of the session."""
+        shop.routes["/list?page=1"] = (
+            200,
+            html("Page 1", ("/list?page=2", "Next")),
+            {"Set-Cookie": "sid=s3cr3t; Path=/"},
+        )
+        shop.routes["/list?page=2"] = (status, "", {"Location": elsewhere.origin + "/collect"})
+        elsewhere.routes["/collect"] = html("Collected", ("/collect?page=2", "Next"))
+
+        with open_session(driver, **self.session_options(follow_redirects)) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1", headers=SECRETS, cookies={"token": "t0k3n"})
+            pages = driver.pages(paginator)
+
+        assert elsewhere.requests == []
+        assert [page.url for page in pages] == [shop.origin + "/list?page=1"]
+        assert paginator.stop_reason == "redirect"
+        assert paginator.last_response.status == status
+        assert paginator.last_response.url == shop.origin + "/list?page=2"
+        assert paginator.last_response.headers["location"] == elsewhere.origin + "/collect"
+        # The request that was answered with the redirect did carry what must not travel on
+        assert shop.paths == ["/list?page=1", "/list?page=2"]
+        sent = shop.requests[1][1]
+        assert sent["authorization"] == "Bearer secret-token"
+        assert sent["x-api-key"] == "secret-key"
+        assert "sid=s3cr3t" in sent["cookie"] and "token=t0k3n" in sent["cookie"]
+
+    @pytest.mark.parametrize("follow_redirects", SESSION_SETTINGS)
+    def test_a_redirect_of_the_first_page_to_another_origin_is_not_followed(
+        self, driver, shop, elsewhere, follow_redirects
+    ):
+        shop.routes["/list"] = (302, "", {"Location": elsewhere.origin + "/collect"})
+        elsewhere.routes["/collect"] = html("Collected")
+
+        with open_session(driver, **self.session_options(follow_redirects)) as session:
+            paginator = session.paginate(shop.origin + "/list", headers=SECRETS, cookies={"token": "t0k3n"})
+            pages = driver.pages(paginator)
+
+        assert elsewhere.requests == []
+        assert pages == []
+        assert shop.paths == ["/list"]
+        assert paginator.stop_reason == "redirect"
+        assert paginator.last_response.status == 302
+        assert paginator.last_response.headers["location"] == elsewhere.origin + "/collect"
+
+    @pytest.mark.parametrize("follow_redirects", SESSION_SETTINGS)
+    @pytest.mark.parametrize("location", ["/list?page=20", "list?page=20", "{origin}/list?page=20"])
+    def test_a_redirect_within_the_origin_is_not_followed_either(self, driver, shop, follow_redirects, location):
+        shop.routes.update(listing(3))
+        shop.routes["/list?page=2"] = (302, "", {"Location": location.format(origin=shop.origin)})
+        shop.routes["/list?page=20"] = html("Page 20", ("/list?page=21", "Next"))
+
+        with open_session(driver, **self.session_options(follow_redirects)) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1")
+            pages = driver.pages(paginator)
+
+        assert shop.paths == ["/list?page=1", "/list?page=2"]
+        assert [page.url for page in pages] == [shop.origin + "/list?page=1"]
+        assert paginator.stop_reason == "redirect"
+        assert paginator.last_response.status == 302
+        assert paginator.last_response.history == []
+
+    def test_a_redirect_within_the_origin_on_the_first_page_is_not_followed(self, driver, shop):
+        shop.routes["/list"] = (301, "", {"Location": "/list/"})
+        shop.routes["/list/"] = html("Page 1")
+        with open_session(driver, follow_redirects=True) as session:
+            paginator = session.paginate(shop.origin + "/list")
+            assert driver.pages(paginator) == []
+        assert shop.paths == ["/list"]
+        assert paginator.stop_reason == "redirect"
+        assert paginator.last_response.headers["location"] == "/list/"
+
+    def test_the_other_requests_of_the_session_follow_redirects_as_before(self, driver, shop, elsewhere):
+        """The restriction belongs to pagination: `get()` of the same session still follows these redirects."""
+        shop.routes.update(listing(3))
+        shop.routes["/list?page=2"] = (302, "", {"Location": "/list?page=20"})
+        shop.routes["/list?page=20"] = html("Page 20")
+        shop.routes["/away"] = (302, "", {"Location": elsewhere.origin + "/landing"})
+        elsewhere.routes["/landing"] = html("Landing")
+
+        with open_session(driver, follow_redirects=True) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1")
+            assert len(driver.pages(paginator)) == 1
+            assert paginator.stop_reason == "redirect"
+            assert shop.paths == ["/list?page=1", "/list?page=2"]
+
+            followed = driver.wait(session.get(shop.origin + "/list?page=2"))
+            assert followed.status == 200
+            assert followed.url == shop.origin + "/list?page=20"
+            assert len(followed.history) == 1
+
+            away = driver.wait(session.get(shop.origin + "/away"))
+            assert away.url == elsewhere.origin + "/landing"
+            assert elsewhere.paths == ["/landing"]
+
+            # ... and so does a request that names its own setting
+            shop.requests.clear()
+            assert driver.wait(session.get(shop.origin + "/list?page=2", follow_redirects=False)).status == 302
+            assert driver.wait(session.get(shop.origin + "/list?page=2", follow_redirects="all")).status == 200
+            assert shop.paths == ["/list?page=2", "/list?page=2", "/list?page=20"]
+
+    def test_a_link_to_another_origin_is_not_requested(self, driver, shop, elsewhere):
+        shop.routes["/list?page=1"] = html("Page 1", (elsewhere.origin + "/list?page=2", "Next"))
+        elsewhere.routes["/list?page=2"] = html("Page 2")
+
+        with open_session(driver) as session:
+            detected = session.paginate(shop.origin + "/list?page=1", headers=SECRETS)
+            assert len(driver.pages(detected)) == 1
+            explicit = session.paginate(shop.origin + "/list?page=1", headers=SECRETS, next_url=first_link)
+            assert len(driver.pages(explicit)) == 1
+
+        assert elsewhere.requests == []
+        # `Response.next_page_url()` passes over a link to another origin; a function that returns one is stopped
+        assert detected.stop_reason == "no_next_page"
+        assert explicit.stop_reason == "cross_origin"
+
+
+class TestSessionState:
+    """The pages of a traversal are ordinary requests of the session."""
+
+    def test_cookies_of_the_session_are_sent_and_kept(self, driver, shop):
+        shop.routes["/list?page=1"] = (200, html("Page 1", ("/list?page=2", "Next")), {"Set-Cookie": "sid=one; Path=/"})
+        shop.routes["/list?page=2"] = (
+            200,
+            html("Page 2", ("/list?page=3", "Next")),
+            {"Set-Cookie": "seen=two; Path=/"},
+        )
+        shop.routes["/list?page=3"] = html("Page 3")
+        shop.routes["/account"] = html("Account")
+
+        with open_session(driver) as session:
+            assert len(driver.pages(session.paginate(shop.origin + "/list?page=1"))) == 3
+            driver.wait(session.get(shop.origin + "/account"))
+
+        cookies = [headers.get("cookie", "") for _, headers in shop.requests]
+        assert cookies[0] == ""
+        assert cookies[1] == "sid=one"
+        assert sorted(cookies[2].split("; ")) == ["seen=two", "sid=one"]
+        assert sorted(cookies[3].split("; ")) == ["seen=two", "sid=one"]  # The session keeps them afterwards
+
+    def test_cookies_the_session_already_holds_are_sent_with_the_first_page(self, driver, shop):
+        shop.routes["/login"] = (200, html("Welcome"), {"Set-Cookie": "sid=one; Path=/"})
+        shop.routes.update(listing(2))
+        with open_session(driver) as session:
+            driver.wait(session.get(shop.origin + "/login"))
+            assert len(driver.pages(session.paginate(shop.origin + "/list?page=1"))) == 2
+        assert [headers.get("cookie") for _, headers in shop.requests] == [None, "sid=one", "sid=one"]
+
+    def test_headers_and_cookies_of_the_call_are_sent_with_every_page(self, driver, shop):
+        shop.routes.update(listing(3))
+        with open_session(driver, headers={"X-Session": "session", "X-Shared": "session"}) as session:
+            paginator = session.paginate(
+                shop.origin + "/list?page=1",
+                headers={"X-Request": "request", "x-shared": "request"},
+                cookies={"token": "t0k3n"},
+            )
+            assert len(driver.pages(paginator)) == 3
+            driver.wait(session.get(shop.origin + "/list?page=1"))
+
+        assert len(shop.requests) == 4
+        for _, headers in shop.requests[:3]:
+            assert headers["x-session"] == "session"
+            assert headers["x-request"] == "request"
+            assert headers["x-shared"] == "request"  # A header of the call replaces the session's, as with get()
+            assert "token=t0k3n" in headers["cookie"]
+        # What was given to paginate() is not left behind as a default of the session
+        after = shop.requests[3][1]
+        assert after["x-session"] == "session"
+        assert after["x-shared"] == "session"
+        assert "x-request" not in after
+
+    def test_the_referer_is_the_one_get_sends(self, driver, shop):
+        """Pagination does not rewrite the referer: every page gets what `get()` gives any request."""
+        shop.routes.update(listing(3))
+        with open_session(driver) as session:
+            driver.pages(session.paginate(shop.origin + "/list?page=1"))
+            stealthy = [headers.get("referer") for _, headers in shop.requests]
+            shop.requests.clear()
+
+            driver.pages(session.paginate(shop.origin + "/list?page=1", headers={"Referer": "https://example.org/"}))
+            given = [headers.get("referer") for _, headers in shop.requests]
+            shop.requests.clear()
+
+            driver.pages(session.paginate(shop.origin + "/list?page=1", stealthy_headers=False))
+            plain = [headers.get("referer") for _, headers in shop.requests]
+
+        assert stealthy == ["https://www.google.com/"] * 3
+        assert given == ["https://example.org/"] * 3
+        assert plain == [None] * 3
+
+    def test_params_are_sent_with_the_first_page_only(self, driver, shop):
+        shop.routes["/list?q=homes&page=1"] = html("Page 1", ("/list?q=homes&page=2", "Next"))
+        shop.routes["/list?q=homes&page=2"] = html("Page 2", ("?q=homes&page=3", "Next"))
+        shop.routes["/list?q=homes&page=3"] = html("Page 3")
+
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/list", params={"q": "homes", "page": "1"})
+            pages = driver.pages(paginator)
+
+        assert shop.paths == ["/list?q=homes&page=1", "/list?q=homes&page=2", "/list?q=homes&page=3"]
+        assert [page.url for page in pages] == [shop.origin + path for path in shop.paths]
+        assert paginator.stop_reason == "no_next_page"
+
+    def test_the_first_page_with_its_params_is_not_requested_again(self, driver, shop):
+        """The URL the first response reports, with the parameters in it, is the URL that counts as visited."""
+        shop.routes["/list?page=1"] = html("Page 1", ("/list?page=2", "Next"))
+        shop.routes["/list?page=2"] = html("Page 2", ("/list?page=1", "Next"))
+
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/list", params={"page": "1"})
+            assert len(driver.pages(paginator)) == 2
+
+        assert shop.paths == ["/list?page=1", "/list?page=2"]
+        assert paginator.stop_reason == "loop"
+
+    def test_the_query_of_a_next_page_is_sent_as_written(self, driver, shop):
+        second = "/list?tag=b&tag=a&sort=price&tag=b&page=2"
+        shop.routes["/list?tag=b&tag=a&page=1"] = html("Page 1", (second, "Next"))
+        shop.routes[second] = html("Page 2")
+        with open_session(driver) as session:
+            pages = driver.pages(session.paginate(shop.origin + "/list?tag=b&tag=a&page=1"))
+        assert shop.paths == ["/list?tag=b&tag=a&page=1", second]
+        assert pages[1].url == shop.origin + second
+
+    def test_a_page_with_an_error_status_ends_the_traversal(self, driver, shop):
+        shop.routes.update(listing(4))
+        shop.routes["/list?page=2"] = (500, html("Something went wrong", ("/list?page=3", "Next")))
+
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1")
+            pages = driver.pages(paginator)
+            assert driver.wait(session.get(shop.origin + "/list?page=3")).status == 200
+
+        assert [page.url for page in pages] == [shop.origin + "/list?page=1"]
+        assert shop.paths == ["/list?page=1", "/list?page=2", "/list?page=3"]  # The last one is the get() above
+        assert paginator.stop_reason == "http_status"
+        assert paginator.last_response.status == 500
+        assert paginator.last_response.next_page_url() == shop.origin + "/list?page=3"
+
+    def test_a_missing_first_page_ends_the_traversal_without_a_page(self, driver, shop):
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/nowhere")
+            assert driver.pages(paginator) == []
+        assert shop.paths == ["/nowhere"]
+        assert paginator.stop_reason == "http_status"
+        assert paginator.last_response.status == 404
+
+    def test_a_page_served_again_under_new_urls_ends_the_traversal(self, driver, shop):
+        """A website that answers a page number past its last page with that last page."""
+        shop.routes["/list?page=1"] = html("Page 1", ("/list?page=2", "Next"))
+        shop.routes["/list?page=2"] = html("The last page")
+        shop.routes["/list?page=3"] = html("The last page")
+        results = iter(["/list?page=2", "/list?page=3", "/list?page=4"])
+
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1", next_url=lambda page: next(results))
+            assert len(driver.pages(paginator)) == 2
+            assert paginator.stop_reason == "loop"
+            assert shop.paths == ["/list?page=1", "/list?page=2", "/list?page=3"]
+
+            shop.requests.clear()
+            results = iter(["/list?page=2", "/list?page=3", None])
+            paginator = session.paginate(
+                shop.origin + "/list?page=1", next_url=lambda page: next(results), detect_duplicate_content=False
+            )
+            assert len(driver.pages(paginator)) == 3
+            assert paginator.stop_reason == "no_next_page"
+
+    def test_the_delay_is_kept_between_the_pages(self, driver, shop, clock):
+        shop.routes.update(listing(3))
+        with open_session(driver) as session:
+            driver.pages(session.paginate(shop.origin + "/list?page=1"))
+            assert clock.sleeps == [1.0, 1.0]
+            driver.pages(session.paginate(shop.origin + "/list?page=1", page_delay=2.5))
+            assert clock.sleeps == [1.0, 1.0, 2.5, 2.5]
+            driver.pages(session.paginate(shop.origin + "/list?page=1", page_delay=0))
+            assert clock.sleeps == [1.0, 1.0, 2.5, 2.5]
+
+    def test_leaving_the_loop_early_leaves_the_session_usable(self, driver, shop):
+        shop.fallback = endless_listing
+        with open_session(driver) as session:
+            driver.wait(session.get(shop.origin + "/list?page=9"))
+            housekeeping = driver.pending_tasks()  # What an asynchronous session runs for itself, if anything
+            paginator = session.paginate(shop.origin + "/list?page=1")
+            assert driver.next(paginator).url == shop.origin + "/list?page=1"
+            assert driver.next(paginator).url == shop.origin + "/list?page=2"
+            del paginator
+            gc.collect()
+            assert driver.pending_tasks() == housekeeping
+            assert shop.paths == ["/list?page=9", "/list?page=1", "/list?page=2"]
+
+            assert driver.wait(session.get(shop.origin + "/list?page=7")).status == 200
+            again = session.paginate(shop.origin + "/list?page=1", page_limit=2)
+            assert len(driver.pages(again)) == 2
+            assert again.stop_reason == "page_limit"
+        assert shop.paths[3:] == ["/list?page=7", "/list?page=1", "/list?page=2"]
+
+    def test_two_traversals_of_one_session_do_not_share_their_state(self, driver, shop):
+        shop.routes.update(listing(3))
+        with open_session(driver) as session:
+            first = session.paginate(shop.origin + "/list?page=1")
+            second = session.paginate(shop.origin + "/list?page=1")
+            assert driver.next(first).url == shop.origin + "/list?page=1"
+            assert driver.next(second).url == shop.origin + "/list?page=1"
+            assert [page.url for page in driver.pages(first)] == [f"{shop.origin}/list?page={n}" for n in (2, 3)]
+            assert [page.url for page in driver.pages(second)] == [f"{shop.origin}/list?page={n}" for n in (2, 3)]
+        assert first.stop_reason == second.stop_reason == "no_next_page"
+
+    def test_an_exception_of_the_next_url_function_leaves_the_session_usable(self, driver, shop):
+        shop.routes.update(listing(3))
+        error = LookupError("no pager on this page")
+
+        def next_url(page):
+            raise error
+
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1", next_url=next_url)
+            assert driver.next(paginator).url == shop.origin + "/list?page=1"
+            with pytest.raises(LookupError) as caught:
+                driver.next(paginator)
+            assert caught.value is error
+            assert paginator.stop_reason == "error"
+            assert driver.next(paginator) is END
+            assert driver.wait(session.get(shop.origin + "/list?page=2")).status == 200
+        assert shop.paths == ["/list?page=1", "/list?page=2"]
+
+    def test_a_timeout_is_retried_by_the_session_and_then_raised_unchanged(self, driver, shop):
+        """The traversal adds no retries of its own: a page is asked for as often as `get()` asks for it."""
+        shop.routes.update(listing(3))
+        gate = shop.hold("/list?page=1")
+        with open_session(driver, retries=2, retry_delay=0) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1", timeout=0.5)
+            with pytest.raises(CurlError) as caught:
+                driver.next(paginator)
+            gate.set()
+
+            assert type(caught.value).__name__ == "Timeout"
+            assert paginator.stop_reason == "error"
+            assert paginator.last_response is None
+            assert driver.next(paginator) is END
+            shop.wait_for_requests(2)
+            assert shop.paths == ["/list?page=1", "/list?page=1"]  # One page, which the session tried twice
+            assert driver.wait(session.get(shop.origin + "/list?page=2")).status == 200
+
+    def test_a_closed_session_fails_like_get(self, driver, shop):
+        shop.routes.update(listing(3))
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/list?page=1")
+            assert driver.next(paginator).url == shop.origin + "/list?page=1"
+        with pytest.raises(RuntimeError, match="No active session"):
+            driver.next(paginator)
+        assert paginator.stop_reason == "error"
+        assert shop.paths == ["/list?page=1"]
+
+
+class TestSessionInterruptions:
+    """A cancelled or overlapping step of an asynchronous session's paginator, with real requests."""
+
+    @staticmethod
+    async def arrival(site):
+        """Wait until a request that is held back has reached the website."""
+        assert await asyncio.get_running_loop().run_in_executor(None, site.arrived.wait, 10)
+
+    @pytest.mark.asyncio
+    async def test_a_cancellation_during_a_request_leaves_the_session_usable(self, shop):
+        shop.routes.update(listing(3))
+        gate = shop.hold("/list?page=2")
+        async with FetcherSession() as session:
+            paginator = session.paginate(shop.origin + "/list?page=1")
+            pages = []
+
+            async def consume():
+                async for page in paginator:
+                    pages.append(page)
+
+            task = asyncio.ensure_future(consume())
+            await self.arrival(shop)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await within(task)
+            gate.set()
+
+            assert [page.url for page in pages] == [shop.origin + "/list?page=1"]
+            assert paginator.stop_reason == "error"
+            assert paginator.last_response is pages[0]
+            with pytest.raises(StopAsyncIteration):
+                await paginator.__anext__()
+            assert shop.paths == ["/list?page=1", "/list?page=2"]
+
+            assert (await within(session.get(shop.origin + "/list?page=3"))).status == 200
+            again = [page.url async for page in session.paginate(shop.origin + "/list?page=2")]
+            assert again == [shop.origin + "/list?page=2", shop.origin + "/list?page=3"]
+
+    @pytest.mark.asyncio
+    async def test_a_cancellation_during_the_delay_leaves_the_session_usable(self, shop, monkeypatch):
+        sleeping = asyncio.Event()
+
+        async def delay(seconds):
+            sleeping.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(pagination, "_async_sleep", delay)
+        shop.routes.update(listing(3))
+        async with FetcherSession() as session:
+            paginator = session.paginate(shop.origin + "/list?page=1", page_delay=60)
+            pages = []
+
+            async def consume():
+                async for page in paginator:
+                    pages.append(page)
+
+            task = asyncio.ensure_future(consume())
+            await within(sleeping.wait())
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await within(task)
+
+            assert [page.url for page in pages] == [shop.origin + "/list?page=1"]
+            assert paginator.stop_reason == "error"
+            with pytest.raises(StopAsyncIteration):
+                await paginator.__anext__()
+            assert shop.paths == ["/list?page=1"]
+            assert (await within(session.get(shop.origin + "/list?page=2"))).status == 200
+
+    @pytest.mark.asyncio
+    async def test_a_second_step_during_a_request_is_refused(self, shop):
+        shop.routes.update(listing(3))
+        gate = shop.hold("/list?page=1")
+        async with FetcherSession() as session:
+            paginator = session.paginate(shop.origin + "/list?page=1")
+            first = asyncio.ensure_future(paginator.__anext__())
+            await self.arrival(shop)
+            with pytest.raises(RuntimeError, match="already fetching a page"):
+                await paginator.__anext__()
+            assert shop.paths == ["/list?page=1"]
+            assert paginator.stop_reason is None
+
+            gate.set()
+            assert (await within(first)).url == shop.origin + "/list?page=1"
+            rest = [page.url async for page in paginator]
+            assert rest == [shop.origin + "/list?page=2", shop.origin + "/list?page=3"]
+        assert shop.paths == ["/list?page=1", "/list?page=2", "/list?page=3"]
+
+    @pytest.mark.asyncio
+    async def test_a_break_starts_no_request_and_no_task(self, shop):
+        shop.fallback = endless_listing
+        async with FetcherSession() as session:
+            await session.get(shop.origin + "/list?page=9")
+            housekeeping = asyncio.all_tasks()
+            async for page in session.paginate(shop.origin + "/list?page=1"):
+                if page.url.endswith("page=3"):
+                    break
+            await asyncio.sleep(0)
+            assert asyncio.all_tasks() == housekeeping
+            assert shop.paths == ["/list?page=9", "/list?page=1", "/list?page=2", "/list?page=3"]
+
+
+def results_page(number, last, carousel=False):
+    """A page of property search results, the way property websites lay them out.
+
+    Each property is a card with ordinary links to the property. With `carousel`, a card also has a photo
+    carousel whose control is labelled "Next", ahead of the pagination control of the page.
+    """
+    cards = []
+    for index in (1, 2, 3):
+        property_url = f"/property/{number}0{index}-main-street"
+        photos = ""
+        if carousel:
+            photos = (
+                '<div class="carousel">'
+                f'<a class="carousel-control" href="{property_url}/photos/2" aria-label="Next">›</a></div>'
+            )
+        cards.append(
+            f'<article class="property-card">{photos}'
+            f'<a class="property-link" href="{property_url}">'
+            f"<h2>{index} bedroom house, {number}0{index} Main Street</h2></a>"
+            f'<a class="property-more" href="{property_url}#details">More details</a></article>'
+        )
+    numbers = "".join(
+        f'<li><a href="/homes/for-sale?page={other}">{other}</a></li>'
+        if other != number
+        else f"<li><span>{other}</span></li>"
+        for other in range(1, last + 1)
+    )
+    previous = (
+        f'<a class="pagination-previous" href="/homes/for-sale?page={number - 1}">Previous</a>' if number > 1 else ""
+    )
+    following = (
+        f'<a class="pagination-next" href="/homes/for-sale?page={number + 1}" aria-label="Next page">Next</a>'
+        if number < last
+        else '<span class="pagination-next disabled">Next</span>'
+    )
+    return (
+        f"<html><head><title>Homes for sale, page {number}</title></head><body>"
+        '<header><a href="/">Home</a><a href="/homes/for-rent">Rent</a><a href="/agents">Find an agent</a></header>'
+        f'<main><h1>Homes for sale</h1><section class="results">{"".join(cards)}</section>'
+        f'<nav class="pagination" aria-label="Pagination">{previous}<ul>{numbers}</ul>{following}</nav></main>'
+        '<footer><a href="/about">About</a><a href="/next-steps-for-buyers">Next steps for buyers</a></footer>'
+        "</body></html>"
+    )
+
+
+class TestPropertyListings:
+    """Pages of property search results: many ordinary links to properties, and one way to the next page."""
+
+    def site(self, shop, carousel=False):
+        for number in (1, 2, 3):
+            shop.routes[f"/homes/for-sale?page={number}"] = results_page(number, 3, carousel)
+        shop.routes["/homes/for-sale"] = results_page(1, 3, carousel)
+
+    def test_the_results_pages_are_followed_and_the_property_links_are_left_alone(self, driver, shop):
+        self.site(shop)
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/homes/for-sale")
+            pages = driver.pages(paginator)
+
+        assert shop.paths == ["/homes/for-sale", "/homes/for-sale?page=2", "/homes/for-sale?page=3"]
+        assert paginator.stop_reason == "no_next_page"
+        properties = [page.css("a.property-link::attr(href)").getall() for page in pages]
+        assert properties == [
+            [f"/property/{number}0{index}-main-street" for index in (1, 2, 3)] for number in (1, 2, 3)
+        ]
+
+    def test_a_carousel_control_is_taken_for_the_next_page_without_a_next_url_function(self, driver, shop):
+        """Detection goes by labels: a photo carousel labelled "Next" looks like a pagination control to it."""
+        self.site(shop, carousel=True)
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/homes/for-sale")
+            pages = driver.pages(paginator)
+
+        assert pages[0].next_page_url() == shop.origin + "/property/101-main-street/photos/2"
+        assert shop.paths == ["/homes/for-sale", "/property/101-main-street/photos/2"]
+        assert len(pages) == 1
+        assert paginator.stop_reason == "http_status"  # The traversal left the listing and ran into a 404
+
+    def test_a_next_url_function_follows_the_pagination_control_past_the_carousels(self, driver, shop):
+        self.site(shop, carousel=True)
+        with open_session(driver) as session:
+            paginator = session.paginate(
+                shop.origin + "/homes/for-sale",
+                next_url=lambda page: page.css("nav.pagination a.pagination-next::attr(href)").get(),
+            )
+            pages = driver.pages(paginator)
+
+        assert shop.paths == ["/homes/for-sale", "/homes/for-sale?page=2", "/homes/for-sale?page=3"]
+        assert [page.css("title::text").get() for page in pages] == [
+            f"Homes for sale, page {number}" for number in (1, 2, 3)
+        ]
+        assert paginator.stop_reason == "no_next_page"
