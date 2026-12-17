@@ -1678,6 +1678,179 @@ class TestRequestOptions:
         assert later == {"timeout": 99}
 
 
+class ParamSite(FakeSite):
+    """A `FakeSite` behind a client that adds `params` to the URL it requests, as `get()` of a session does.
+
+    `defaults` are parameters such a client adds to every request, whatever the request brings along itself.
+    A page is looked up, recorded and answered under the URL that is requested in the end.
+    """
+
+    def __init__(self, pages=None, defaults=None):
+        super().__init__(pages)
+        self.defaults = defaults
+
+    def _answer(self, url, options):
+        for params in (self.defaults, options.get("params")):
+            pairs = params.items() if isinstance(params, dict) else params or ()
+            for name, value in pairs:
+                for item in value if isinstance(value, list) else [value]:
+                    url += f"{'&' if '?' in url else '?'}{name}={item}"
+        return super()._answer(url, options)
+
+
+class TestFirstPageParams:
+    """`params` are added to the URL of the first request, so the URL as it is written is not the URL requested.
+
+    The first page counts as visited under the URL that was requested, which is the URL its response reports.
+    The start URL as it is written, without the parameters, is the URL of another page.
+    """
+
+    def test_the_start_url_without_its_params_is_another_page(self, driver):
+        site = ParamSite(
+            {
+                "/archive?year=2024": html("Archive of 2024", ("/archive", "Next")),
+                "/archive": html("Archive of this year"),
+            }
+        )
+        paginator = driver.paginate(site, ORIGIN + "/archive", first_options={"params": {"year": "2024"}})
+        pages = driver.pages(paginator)
+        assert site.paths == ["/archive?year=2024", "/archive"]
+        assert [options for _, options in site.requests] == [{"params": {"year": "2024"}}, {}]
+        assert [page.url for page in pages] == [ORIGIN + "/archive?year=2024", ORIGIN + "/archive"]
+        assert paginator.stop_reason == "no_next_page"
+
+    def test_the_start_url_without_its_params_is_requested_once(self, driver):
+        """Once it was requested, the URL as it is written is a visited URL like any other."""
+        site = ParamSite(
+            {
+                "/archive?year=2024": html("Archive of 2024", ("/archive", "Next")),
+                "/archive": html("Archive of this year", ("/archive", "Next")),
+            }
+        )
+        paginator = driver.paginate(
+            site, ORIGIN + "/archive", first_options={"params": {"year": "2024"}}, next_url=first_link
+        )
+        assert len(driver.pages(paginator)) == 2
+        assert site.paths == ["/archive?year=2024", "/archive"]
+        assert paginator.stop_reason == "loop"
+
+    def test_the_first_page_with_its_params_is_not_requested_again(self, driver):
+        site = ParamSite({"/archive?year=2024": html("Archive of 2024", ("/archive?year=2024", "Next"))})
+        paginator = driver.paginate(
+            site, ORIGIN + "/archive", first_options={"params": {"year": "2024"}}, next_url=first_link
+        )
+        assert len(driver.pages(paginator)) == 1
+        assert site.paths == ["/archive?year=2024"]
+        assert paginator.stop_reason == "loop"
+
+    @pytest.mark.parametrize(
+        "start,first_options",
+        [("/archive?year=2024", None), ("/archive", {"params": {"year": "2024"}})],
+        ids=["written", "params"],
+    )
+    def test_a_query_gives_the_same_traversal_written_out_or_sent_as_params(self, driver, start, first_options):
+        """Both ways of asking for the archive of 2024 visit the same two pages and end on the same loop."""
+        site = ParamSite(
+            {
+                "/archive?year=2024": html("Archive of 2024", ("/archive", "Next")),
+                "/archive": html("Archive of this year", ("/archive?year=2024", "Next")),
+            }
+        )
+        paginator = driver.paginate(site, ORIGIN + start, first_options=first_options)
+        assert len(driver.pages(paginator)) == 2
+        assert site.paths == ["/archive?year=2024", "/archive"]
+        assert paginator.stop_reason == "loop"
+
+    def test_params_that_leave_the_url_as_written_keep_it_visited(self, driver):
+        """Parameters can add nothing, an empty list of values for one: the URL as written is then requested."""
+        site = ParamSite({"/archive": html("Archive", ("/archive", "Next"))})
+        paginator = driver.paginate(
+            site, ORIGIN + "/archive", first_options={"params": {"year": []}}, next_url=first_link
+        )
+        assert len(driver.pages(paginator)) == 1
+        assert site.paths == ["/archive"]
+        assert paginator.stop_reason == "loop"
+
+    def test_params_that_every_request_carries_keep_the_start_url_visited(self, driver):
+        """Requested again, the start URL would get the same parameters and be the first page once more."""
+        site = ParamSite({"/archive?year=2024": html("Archive of 2024", ("/archive", "Next"))})
+        options = {"params": {"year": "2024"}}
+        paginator = driver.paginate(site, ORIGIN + "/archive", first_options=options, next_options=options)
+        assert len(driver.pages(paginator)) == 1
+        assert site.paths == ["/archive?year=2024"]
+        assert paginator.stop_reason == "loop"
+
+    @pytest.mark.parametrize(
+        "first_options", [None, {"params": None}, {"params": {}}], ids=["no options", "params=None", "empty params"]
+    )
+    @pytest.mark.parametrize("again", ["/list?q=café", "/list?q=caf%C3%A9"], ids=["as written", "as reported"])
+    def test_without_params_the_start_url_is_visited_before_any_response(self, driver, first_options, again):
+        """Nothing is added to the URL, so it is the URL of the first page, however the client spells it."""
+        first = make_page(ORIGIN + "/list?q=caf%C3%A9", html("Cafés", (again, "Next")))
+        site = ParamSite({"/list?q=café": first})
+        paginator = driver.paginate(site, ORIGIN + "/list?q=café", first_options=first_options, next_url=first_link)
+        assert len(driver.pages(paginator)) == 1
+        assert site.paths == ["/list?q=café"]
+        assert paginator.stop_reason == "loop"
+
+    def test_params_are_added_to_a_query_that_is_already_written(self, driver):
+        site = ParamSite(
+            {
+                "/archive?sort=asc&year=2024": html("2024, oldest first", ("/archive?sort=asc", "Next")),
+                "/archive?sort=asc": html("This year, oldest first", ("/archive?sort=asc&year=2024", "Next")),
+            }
+        )
+        paginator = driver.paginate(site, ORIGIN + "/archive?sort=asc", first_options={"params": {"year": "2024"}})
+        assert len(driver.pages(paginator)) == 2
+        assert site.paths == ["/archive?sort=asc&year=2024", "/archive?sort=asc"]
+        assert paginator.stop_reason == "loop"
+
+    @pytest.mark.parametrize("params", [[("tag", "a"), ("tag", "b")], {"tag": ["a", "b"]}], ids=["pairs", "list"])
+    def test_repeated_params_are_compared_in_the_order_they_were_sent(self, driver, params):
+        """`tag=a&tag=b` was requested: `tag=b&tag=a` and the URL without parameters are two other pages."""
+        site = ParamSite(
+            {
+                "/archive?tag=a&tag=b": html("A then B", ("/archive?tag=b&tag=a", "Next")),
+                "/archive?tag=b&tag=a": html("B then A", ("/archive", "Next")),
+                "/archive": html("Everything", ("/archive?tag=a&tag=b", "Next")),
+            }
+        )
+        paginator = driver.paginate(site, ORIGIN + "/archive", first_options={"params": params})
+        assert len(driver.pages(paginator)) == 3
+        assert site.paths == ["/archive?tag=a&tag=b", "/archive?tag=b&tag=a", "/archive"]
+        assert paginator.stop_reason == "loop"
+
+    @pytest.mark.parametrize("again", ["/archive", "/archive?token=t"], ids=["as written", "as reported"])
+    def test_parameters_the_client_adds_to_every_request_keep_the_start_url_visited(self, driver, again):
+        """Default parameters are added whenever a URL is requested, so writing the start URL again is a loop."""
+        site = ParamSite(
+            {
+                "/archive?token=t": html("Archive", ("/archive/2", "Next")),
+                "/archive/2?token=t": html("Archive, page 2", (again, "Next")),
+            },
+            defaults={"token": "t"},
+        )
+        paginator = driver.paginate(site, ORIGIN + "/archive")
+        assert len(driver.pages(paginator)) == 2
+        assert site.paths == ["/archive?token=t", "/archive/2?token=t"]
+        assert paginator.stop_reason == "loop"
+
+    def test_params_on_top_of_parameters_the_client_adds_to_every_request(self, driver):
+        site = ParamSite(
+            {
+                "/archive?token=t&year=2024": html("Archive of 2024", ("/archive", "Next")),
+                "/archive?token=t": html("Archive of this year", ("/archive", "Next")),
+            },
+            defaults={"token": "t"},
+        )
+        paginator = driver.paginate(
+            site, ORIGIN + "/archive", first_options={"params": {"year": "2024"}}, next_url=first_link
+        )
+        assert len(driver.pages(paginator)) == 2
+        assert site.paths == ["/archive?token=t&year=2024", "/archive?token=t"]
+        assert paginator.stop_reason == "loop"
+
+
 # ---------------------------------------------------------------------------------------------------------
 # `paginate()` of the static sessions, against websites on local ports
 # ---------------------------------------------------------------------------------------------------------
@@ -2336,6 +2509,126 @@ class TestSessionState:
             driver.next(paginator)
         assert paginator.stop_reason == "error"
         assert shop.paths == ["/list?page=1"]
+
+
+class TestSessionFirstPageParams:
+    """The first page of `paginate()` with `params`: the URL that was requested counts, not the URL as written."""
+
+    @staticmethod
+    def add_to_every_request(driver, session, params):
+        """Default parameters for every request. `FetcherSession` has no option for them; curl's session has."""
+        curl = session._curl_session if driver.mode == "sync" else session._async_curl_session
+        curl.params = params
+
+    def test_the_start_url_without_its_params_is_another_page(self, driver, shop):
+        shop.routes["/archive?year=2024"] = html("Archive of 2024", ("/archive", "Next"))
+        shop.routes["/archive"] = html("Archive of this year")
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/archive", params={"year": "2024"})
+            pages = driver.pages(paginator)
+
+        assert shop.paths == ["/archive?year=2024", "/archive"]
+        assert [page.url for page in pages] == [shop.origin + "/archive?year=2024", shop.origin + "/archive"]
+        assert paginator.stop_reason == "no_next_page"
+
+    @pytest.mark.parametrize(
+        "start,params", [("/archive?year=2024", None), ("/archive", {"year": "2024"})], ids=["written", "params"]
+    )
+    def test_a_query_gives_the_same_traversal_written_out_or_sent_as_params(self, driver, shop, start, params):
+        shop.routes["/archive?year=2024"] = html("Archive of 2024", ("/archive", "Next"))
+        shop.routes["/archive"] = html("Archive of this year", ("/archive?year=2024", "Next"))
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + start, params=params)
+            pages = driver.pages(paginator)
+
+        assert shop.paths == ["/archive?year=2024", "/archive"]
+        assert len(pages) == 2
+        assert paginator.stop_reason == "loop"
+
+    def test_a_link_from_the_first_page_to_itself_is_a_loop(self, driver, shop):
+        shop.routes["/archive?year=2024"] = html("Archive of 2024", ("/archive?year=2024", "Next"))
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/archive", params={"year": "2024"}, next_url=first_link)
+            pages = driver.pages(paginator)
+
+        assert shop.paths == ["/archive?year=2024"]
+        assert len(pages) == 1
+        assert paginator.stop_reason == "loop"
+
+    def test_params_that_leave_the_url_as_written_keep_it_visited(self, driver, shop):
+        """An empty list of values adds nothing to the URL, so the URL as written is the one that is requested."""
+        shop.routes["/archive"] = html("Archive", ("/archive", "Next"))
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/archive", params={"tag": []}, next_url=first_link)
+            pages = driver.pages(paginator)
+
+        assert shop.paths == ["/archive"]
+        assert len(pages) == 1
+        assert paginator.stop_reason == "loop"
+
+    def test_params_are_added_to_a_query_that_is_already_written(self, driver, shop):
+        shop.routes["/archive?sort=asc&year=2024"] = html("2024, oldest first", ("/archive?sort=asc", "Next"))
+        shop.routes["/archive?sort=asc"] = html("This year, oldest first", ("/archive?sort=asc&year=2024", "Next"))
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/archive?sort=asc", params={"year": "2024"})
+            pages = driver.pages(paginator)
+
+        assert shop.paths == ["/archive?sort=asc&year=2024", "/archive?sort=asc"]
+        assert len(pages) == 2
+        assert paginator.stop_reason == "loop"
+
+    def test_params_that_replace_a_value_of_the_written_query(self, driver, shop):
+        """How `params` and a written query are merged is the client's business: the URL it requested counts."""
+        shop.routes["/archive?year=2023"] = html("Archive of 2023")
+        shop.fallback = lambda path: html(f"The archive at {path}", ("/archive?year=2023", "Next"))
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/archive?year=2023", params={"year": "2024"})
+            pages = driver.pages(paginator)
+
+        assert len(shop.paths) == 2
+        assert "year=2024" in shop.paths[0] and shop.paths[0] != "/archive?year=2023"
+        assert shop.paths[1] == "/archive?year=2023"
+        assert [page.url for page in pages] == [shop.origin + path for path in shop.paths]
+        assert paginator.stop_reason == "no_next_page"
+
+    @pytest.mark.parametrize("params", [[("tag", "a"), ("tag", "b")], {"tag": ["a", "b"]}], ids=["pairs", "list"])
+    def test_repeated_params_are_compared_in_the_order_they_were_sent(self, driver, shop, params):
+        shop.routes["/archive?tag=a&tag=b"] = html("A then B", ("/archive?tag=b&tag=a", "Next"))
+        shop.routes["/archive?tag=b&tag=a"] = html("B then A", ("/archive", "Next"))
+        shop.routes["/archive"] = html("Everything", ("/archive?tag=a&tag=b", "Next"))
+        with open_session(driver) as session:
+            paginator = session.paginate(shop.origin + "/archive", params=params)
+            pages = driver.pages(paginator)
+
+        assert shop.paths == ["/archive?tag=a&tag=b", "/archive?tag=b&tag=a", "/archive"]
+        assert len(pages) == 3
+        assert paginator.stop_reason == "loop"
+
+    @pytest.mark.parametrize("again", ["/archive", "/archive?token=t"], ids=["as written", "as reported"])
+    def test_default_params_of_the_curl_session_keep_the_start_url_visited(self, driver, shop, again):
+        """Default parameters are added whenever a URL is requested, so writing the start URL again is a loop."""
+        shop.routes["/archive?token=t"] = html("Archive", ("/archive/2", "Next"))
+        shop.routes["/archive/2?token=t"] = html("Archive, page 2", (again, "Next"))
+        with open_session(driver) as session:
+            self.add_to_every_request(driver, session, {"token": "t"})
+            paginator = session.paginate(shop.origin + "/archive")
+            pages = driver.pages(paginator)
+
+        assert shop.paths == ["/archive?token=t", "/archive/2?token=t"]
+        assert len(pages) == 2
+        assert paginator.stop_reason == "loop"
+
+    def test_params_on_top_of_default_params_of_the_curl_session(self, driver, shop):
+        shop.routes["/archive?token=t&year=2024"] = html("Archive of 2024", ("/archive", "Next"))
+        shop.routes["/archive?token=t"] = html("Archive of this year", ("/archive", "Next"))
+        with open_session(driver) as session:
+            self.add_to_every_request(driver, session, {"token": "t"})
+            paginator = session.paginate(shop.origin + "/archive", params={"year": "2024"}, next_url=first_link)
+            pages = driver.pages(paginator)
+
+        assert shop.paths == ["/archive?token=t&year=2024", "/archive?token=t"]
+        assert len(pages) == 2
+        assert paginator.stop_reason == "loop"
 
 
 class TestSessionInterruptions:

@@ -188,13 +188,19 @@ class _Traversal:
             )
 
         self._start = start
-        self._visited: Set[Tuple] = {start.key}
         self._digests: Optional[Set[bytes]] = set() if detect_duplicate_content else None
         self._page_limit = page_limit
         self._page_delay = delay
         self._next_url = next_url
         self._first_options = dict(first_options or {})
         self._next_options = dict(next_options or {})
+        # The URLs that count as visited: the URLs the traversal requested, as they are written, and the URLs
+        # the responses reported. `params` that only the first request carries are added to its URL alone:
+        # the start URL as it is written is then not the URL that is requested, and a link to it leads to
+        # another page. It counts as visited only once the first response reports it (see `accept()`) or
+        # once it is requested for itself.
+        params = self._first_options.get("params")
+        self._visited: Set[Tuple] = set() if params and params != self._next_options.get("params") else {start.key}
         self._requested = 0  # Pages requested so far. Retries inside one request are the session's business
         self._requested_key: Tuple = start.key
         self._yielded = 0
@@ -269,12 +275,13 @@ class _Traversal:
             self._stop("http_status", f"{final.url} answered with the status {status}")
             return False
 
-        if final.key != self._requested_key:
+        if final.key != self._requested_key and final.key in self._visited:
             # The client can spell a URL differently when it sends it (percent-encoding, dot segments)
-            if final.key in self._visited:
-                self._stop("loop", f"{final.url} was already visited")
-                return False
-            self._visited.add(final.key)
+            self._stop("loop", f"{final.url} was already visited")
+            return False
+        # The URL a response reports is the URL the client requested. For a first page with `params`, it is
+        # the only record of that URL
+        self._visited.add(final.key)
 
         if self._digests is not None:
             digest = blake2b(response.body, digest_size=16).digest()
@@ -352,7 +359,8 @@ class _PaginatorBase:
         :param next_url: A function that takes a page and returns the URL of the next one, or ``None`` when
             there is none. Without it, `Response.next_page_url()` decides.
         :param detect_duplicate_content: End the traversal when a page has exactly the content of an earlier one.
-        :param first_options: The request options of the first page.
+        :param first_options: The request options of the first page. With `params` among them, the first page
+            counts as visited under the URL its response reports, not under `url` as it is written.
         :param next_options: The request options of every later page.
         :raises TypeError: If an argument has the wrong type.
         :raises ValueError: If the URL, the limit or the delay cannot be used.
