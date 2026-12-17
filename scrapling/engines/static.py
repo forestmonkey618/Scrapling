@@ -1,5 +1,6 @@
 from abc import ABC
 from random import choice
+from typing import NoReturn
 from time import sleep as time_sleep
 from urllib.parse import urlencode
 from asyncio import sleep as asyncio_sleep
@@ -19,6 +20,7 @@ from scrapling.core._types import (
     Dict,
     Tuple,
     Unpack,
+    Mapping,
     Optional,
     Awaitable,
     ProxyType,
@@ -28,6 +30,7 @@ from scrapling.core._types import (
 
 from .toolbelt.custom import Response
 from .toolbelt.convertor import ResponseFactory
+from .toolbelt.pagination import NextUrl, Paginator, AsyncPaginator
 from .toolbelt.proxy_rotation import ProxyRotator, is_proxy_error
 from ._browsers._types import RequestsSession, GetRequestParams, DataRequestParams, ImpersonateType
 from .toolbelt.fingerprints import generate_headers, __default_useragent__
@@ -42,6 +45,20 @@ _FOLLOW_REDIRECTS_STRINGS: Dict[str, CurlFollow] = {
     "obeycode": CurlFollow.OBEYCODE,
     "firstonly": CurlFollow.FIRSTONLY,
 }
+
+# The request options `paginate()` accepts: the options of `get()` that Scrapling documents, and nothing else.
+# `get()` hands every other option to curl_cffi as it is, and one of those (`allow_redirects`) would switch
+# redirects back on. `proxy_rotator` is an option of the session, not of a request.
+_PAGINATION_OPTIONS = (
+    frozenset(GetRequestParams.__required_keys__ | GetRequestParams.__optional_keys__) - {"proxy_rotator"}
+) | {"default_encoding"}
+# The request options that describe the first page of `paginate()` only. A later page has its query string in
+# its URL, and `params` sent again would put the query string of the first page in its place.
+_FIRST_PAGE_OPTIONS = frozenset({"params"})
+_ONE_SHOT_PAGINATION = (
+    "paginate() needs a session, which keeps its cookies from one page to the next. "
+    "Use `with FetcherSession() as session:` or `async with FetcherSession() as session:`."
+)
 
 
 def _select_random_browser(impersonate: ImpersonateType) -> Optional[BrowserTypeLiteral]:
@@ -200,6 +217,46 @@ class _ConfigurationLogic(ABC):
                 )
 
         return final_args
+
+    def _pagination_options(self, options: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Check the request options given to `paginate()` and split them for the first and the later pages.
+
+        Every pagination request is sent with redirects switched off, whatever `follow_redirects` of the
+        session says: a redirect that is followed takes the headers of the request, and the cookies the
+        session holds for the destination, to a URL that nobody checked against the origin of the listing.
+        The other requests of the session are not affected.
+
+        :param options: The request options of `get()`, as given to `paginate()`.
+        :return: The options of the first request and the options of every later request.
+        :raises TypeError: If an option is not one of the documented request options of `get()`.
+        :raises ValueError: If an option asks for redirects to be followed, or `adaptive_domain` is configured.
+        """
+        unknown = sorted(set(options) - _PAGINATION_OPTIONS)
+        if unknown:
+            raise TypeError(
+                f"paginate() got unexpected request option(s): {', '.join(unknown)}. "
+                "It accepts the documented request options of get() only."
+            )
+
+        follow_redirects = options.get("follow_redirects")
+        if follow_redirects is not None and follow_redirects is not False:
+            raise ValueError(
+                f"paginate() does not follow redirects, so follow_redirects={follow_redirects!r} cannot be honoured. "
+                "Remove the option or pass False."
+            )
+        if options.get("max_redirects") is not None:
+            raise ValueError("paginate() does not follow redirects, so 'max_redirects' does not apply. Remove it.")
+
+        selector_config = options.get("selector_config") or self.selector_config
+        if selector_config.get("adaptive_domain"):
+            raise ValueError(
+                "paginate() cannot be used with 'adaptive_domain': it replaces the URL of every response, "
+                "and pagination has to check the real URL of each page."
+            )
+
+        first = {key: value for key, value in options.items() if key != "max_redirects"}
+        first["follow_redirects"] = False
+        return first, {key: value for key, value in first.items() if key not in _FIRST_PAGE_OPTIONS}
 
     def _headers_job(self, url, headers: Dict, stealth: bool, impersonate_enabled: bool) -> Dict:
         """
@@ -448,6 +505,71 @@ class _SyncSessionLogic(_ConfigurationLogic):
         stealthy_headers = kwargs.pop("stealthy_headers", None)
         return self._make_request("DELETE", stealth=stealthy_headers, url=url, **kwargs)
 
+    def paginate(
+        self,
+        url: str,
+        *,
+        page_limit: int = 10,
+        page_delay: float = 1.0,
+        next_url: Optional[NextUrl] = None,
+        detect_duplicate_content: bool = True,
+        **kwargs: Unpack[GetRequestParams],
+    ) -> Paginator:
+        """
+        Go through the pages of a listing: request `url` with GET, then the page its next-page link points to,
+        and so on.
+
+        Nothing is requested before the iteration starts. Each step of the iteration requests one page with
+        this session's `get()`, so the pages share the session's cookies, headers, retries and timeout.
+
+        The traversal is bounded and stays on one website:
+
+        - At most `page_limit` pages are requested, at least `page_delay` seconds apart.
+        - Only http(s) URLs on the origin (scheme, host and port) of `url` are requested. A URL with
+          credentials, whitespace, control characters or backslashes is never requested.
+        - Redirects are not followed, whatever `follow_redirects` of the session says, so the headers and the
+          cookies of a request never reach a URL that was not checked. A page that answers with a redirect
+          ends the traversal: start from the final URL of the listing.
+        - No URL is requested twice.
+        - A page is handed over, and searched for its next-page link, only when its status is 200-299.
+
+        `stop_reason` of the returned iterator tells why the traversal ended, and `last_response` holds the
+        last response that was received, including one that was turned down. An exception of the session
+        or of `next_url` ends the traversal and is raised unchanged.
+
+        :param url: The URL of the first page.
+        :param page_limit: The highest number of pages to request, a positive integer. A page is one call of
+            `get()`: with the session's retries, more HTTP requests than pages can be sent.
+        :param page_delay: The least number of seconds between receiving a page and requesting the next one.
+        :param next_url: A function that takes a page and returns the URL of the next page, absolute or
+            relative to that page, or `None` when there is no next page. Without it, `next_page_url()` of
+            the page decides. That method cannot tell for certain that a link is a pagination control, so
+            pass a function when the navigation of a website is ambiguous.
+        :param detect_duplicate_content: End the traversal when a page has exactly the content of an earlier
+            page. Enabled by default.
+        :param kwargs: The request options that the documentation of `get()` lists, and `default_encoding`.
+            They are sent with every page, except for:
+            - params: Sent with the first page only. A later page has its query string in its URL.
+            - follow_redirects: Only False is accepted.
+            - max_redirects: Not accepted.
+            - selector_config: `adaptive_domain` is not accepted, here or in the session.
+            The other arguments of `curl_cffi`, which `get()` passes on, are not accepted.
+        :return: A `Paginator`, a lazy iterator of `Response` objects.
+        :raises TypeError: If an argument has the wrong type, or a request option is not an option of `get()`.
+        :raises ValueError: If `url`, `page_limit`, `page_delay` or a request option cannot be used.
+        """
+        first_options, next_options = self._pagination_options(kwargs)
+        return Paginator(
+            self.get,
+            url,
+            page_limit=page_limit,
+            page_delay=page_delay,
+            next_url=next_url,
+            detect_duplicate_content=detect_duplicate_content,
+            first_options=first_options,
+            next_options=next_options,
+        )
+
 
 class _ASyncSessionLogic(_ConfigurationLogic):
     __slots__ = ("_async_curl_session",)
@@ -667,6 +789,72 @@ class _ASyncSessionLogic(_ConfigurationLogic):
         stealthy_headers = kwargs.pop("stealthy_headers", None)
         return self._make_request("DELETE", stealth=stealthy_headers, url=url, **kwargs)
 
+    def paginate(
+        self,
+        url: str,
+        *,
+        page_limit: int = 10,
+        page_delay: float = 1.0,
+        next_url: Optional[NextUrl] = None,
+        detect_duplicate_content: bool = True,
+        **kwargs: Unpack[GetRequestParams],
+    ) -> AsyncPaginator:
+        """
+        Go through the pages of a listing: request `url` with GET, then the page its next-page link points to,
+        and so on.
+
+        Nothing is requested before the iteration starts. Each step of the iteration requests one page with
+        this session's `get()`, so the pages share the session's cookies, headers, retries and timeout.
+
+        The traversal is bounded and stays on one website:
+
+        - At most `page_limit` pages are requested, at least `page_delay` seconds apart.
+        - Only http(s) URLs on the origin (scheme, host and port) of `url` are requested. A URL with
+          credentials, whitespace, control characters or backslashes is never requested.
+        - Redirects are not followed, whatever `follow_redirects` of the session says, so the headers and the
+          cookies of a request never reach a URL that was not checked. A page that answers with a redirect
+          ends the traversal: start from the final URL of the listing.
+        - No URL is requested twice.
+        - A page is handed over, and searched for its next-page link, only when its status is 200-299.
+
+        `stop_reason` of the returned iterator tells why the traversal ended, and `last_response` holds the
+        last response that was received, including one that was turned down. An exception of the session
+        or of `next_url` ends the traversal and is raised unchanged.
+
+        :param url: The URL of the first page.
+        :param page_limit: The highest number of pages to request, a positive integer. A page is one call of
+            `get()`: with the session's retries, more HTTP requests than pages can be sent.
+        :param page_delay: The least number of seconds between receiving a page and requesting the next one.
+        :param next_url: A function that takes a page and returns the URL of the next page, absolute or
+            relative to that page, or `None` when there is no next page. It is a regular function, not a
+            coroutine function. Without it, `next_page_url()` of the page decides. That method cannot tell
+            for certain that a link is a pagination control, so pass a function when the navigation of a
+            website is ambiguous.
+        :param detect_duplicate_content: End the traversal when a page has exactly the content of an earlier
+            page. Enabled by default.
+        :param kwargs: The request options that the documentation of `get()` lists, and `default_encoding`.
+            They are sent with every page, except for:
+            - params: Sent with the first page only. A later page has its query string in its URL.
+            - follow_redirects: Only False is accepted.
+            - max_redirects: Not accepted.
+            - selector_config: `adaptive_domain` is not accepted, here or in the session.
+            The other arguments of `curl_cffi`, which `get()` passes on, are not accepted.
+        :return: An `AsyncPaginator`, a lazy asynchronous iterator of `Response` objects for `async for`.
+        :raises TypeError: If an argument has the wrong type, or a request option is not an option of `get()`.
+        :raises ValueError: If `url`, `page_limit`, `page_delay` or a request option cannot be used.
+        """
+        first_options, next_options = self._pagination_options(kwargs)
+        return AsyncPaginator(
+            self.get,
+            url,
+            page_limit=page_limit,
+            page_delay=page_delay,
+            next_url=next_url,
+            detect_duplicate_content=detect_duplicate_content,
+            first_options=first_options,
+            next_options=next_options,
+        )
+
 
 class FetcherSession:
     """
@@ -819,6 +1007,10 @@ class FetcherClient(_SyncSessionLogic):
         self.__exit__: Any = None
         self._curl_session: Any = _NO_SESSION
 
+    def paginate(self, url: str, **kwargs: Any) -> NoReturn:
+        """Not available: a one-shot client keeps no cookies from one request to the next. Use `FetcherSession`."""
+        raise NotImplementedError(_ONE_SHOT_PAGINATION)
+
 
 class AsyncFetcherClient(_ASyncSessionLogic):
     __slots__ = ("__aenter__", "__aexit__")
@@ -828,3 +1020,7 @@ class AsyncFetcherClient(_ASyncSessionLogic):
         self.__aenter__: Any = None
         self.__aexit__: Any = None
         self._async_curl_session: Any = _NO_SESSION
+
+    def paginate(self, url: str, **kwargs: Any) -> NoReturn:
+        """Not available: a one-shot client keeps no cookies from one request to the next. Use `FetcherSession`."""
+        raise NotImplementedError(_ONE_SHOT_PAGINATION)
