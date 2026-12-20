@@ -268,6 +268,120 @@ The `Fetcher` class uses `FetcherSession` to create a temporary session with eac
 - **Resource efficiency**: Better memory and CPU usage for multiple requests
 - **Centralized configuration**: Single place to manage request settings
 
+### Pagination
+
+A session can go through the pages of a listing for you. The `paginate()` method requests the URL you give it with a GET request, then the page its next-page link points to, and so on. It returns a lazy iterator: nothing is requested before your loop starts, and each step of the loop requests one page.
+
+```python
+from scrapling.fetchers import FetcherSession
+
+with FetcherSession(impersonate='chrome') as session:
+    pages = session.paginate('https://example.com/products', page_limit=5)
+    for page in pages:
+        print(page.url, len(page.css('.product')))
+
+    print(pages.stop_reason)  # Why it stopped: 'no_next_page', 'page_limit', ...
+```
+
+In asynchronous code, it's the same call with `async for`
+
+```python
+async with FetcherSession(impersonate='chrome') as session:
+    pages = session.paginate('https://example.com/products', page_limit=5)
+    async for page in pages:
+        print(page.url, len(page.css('.product')))
+
+    print(pages.stop_reason)
+```
+
+The pages are requested through the session, one at a time, so they share its cookies, headers, proxy, retries, and timeout. `paginate()` is a method of the session that `FetcherSession` gives you inside `with` or `async with`. The `Fetcher` and `AsyncFetcher` classes don't have it because they keep no cookies from one request to the next.
+
+It takes these arguments:
+
+- **url**: The URL of the first page.
+- **page_limit**: The highest number of pages to request. It must be a positive integer. **Defaults to 10**.
+- **page_delay**: The least number of seconds between receiving a page and requesting the next one. Pass `0` to switch it off. **Defaults to 1 second**.
+- **next_url**: A function that takes a page and returns the URL of the next page, or `None` when there is no next page. More on that [below](#choosing-the-next-page-yourself).
+- **detect_duplicate_content**: Stop when a page has exactly the same content as an earlier page. Some websites serve their last page again for every page number after it. **Defaults to True**.
+
+Other than these, it accepts the request arguments of `get()` from [above](#shared-arguments), like `headers`, `cookies`, `params`, `timeout`, `retries`, `proxy`, `impersonate`, and `default_encoding`. They are used for every page, with the exceptions explained [below](#request-arguments-while-paginating).
+
+#### What it will not do
+
+Following links automatically can go wrong on a website you don't control, so a traversal is bounded:
+
+- It requests at most `page_limit` pages.
+- It requests only `http` and `https` URLs on the origin of the first URL, which means the same scheme, the same host, and the same port. For example, `https://example.com` and `https://www.example.com` are two different origins. A URL that contains credentials, whitespace, control characters, or backslashes is never requested.
+- It doesn't follow redirects, even if the session does. A followed redirect would take the headers of your request to an address that nobody checked, which may be another website. A page that answers with a redirect ends the traversal instead, so start from the final URL of the listing.
+- It doesn't request the same URL twice.
+- It gives you only the pages that answered with a status from 200 to 299, and it looks for the next page only in those.
+
+When one of these rules stops the traversal, the loop ends normally, and no exception is raised. Invalid arguments, like `page_limit=0`, raise an error when you call `paginate()`, before any request.
+
+#### Why it stopped
+
+After the loop, `stop_reason` tells you why the traversal ended:
+
+| `stop_reason`        | What happened                                                                                               |
+|----------------------|-------------------------------------------------------------------------------------------------------------|
+| `'no_next_page'`     | The last page has no next-page link. This is how a complete traversal ends.                                 |
+| `'page_limit'`       | `page_limit` pages were requested. There may be more pages.                                                 |
+| `'loop'`             | The next URL was already requested, or a page had exactly the same content as an earlier page.              |
+| `'invalid_next_url'` | The next URL can't be requested (not `http`/`https`, malformed, or with credentials).                       |
+| `'cross_origin'`     | The next URL is outside the origin of the first URL.                                                        |
+| `'redirect'`         | A page answered with a redirect (a 3xx status).                                                             |
+| `'http_status'`      | A page answered with another status outside 200-299.                                                        |
+| `'error'`            | An exception or a cancellation interrupted the traversal. The exception was raised to your code unchanged.  |
+| `None`               | The traversal didn't end: it hasn't started, it's still running, or you left the loop yourself.             |
+
+A traversal that is cut short by one of the reasons from `'loop'` to `'http_status'` also logs a warning. The `last_response` property holds the last response that was received. That includes a response that ended the traversal and was not given to your loop, such as the redirect or the error page.
+
+```python
+with FetcherSession() as session:
+    pages = session.paginate('https://example.com/products')
+    for page in pages:
+        ...
+
+    if pages.stop_reason == 'redirect':
+        print(pages.last_response.status, pages.last_response.headers.get('location'))
+```
+
+#### Choosing the next page yourself
+
+If you don't pass `next_url`, each page is asked for its next page with `page.next_page_url()`. That method looks for these signals in order: an element with `rel="next"`, a link whose accessible label (`aria-label`/`aria-labelledby`) or whose text is the name of a next-page control ("Next", "Next page", "Older posts", "›", "»", and the like), and finally a link with a higher page number when the URL of the page itself has one (`?page=2`, `?p=2`, or `/page/2/`).
+
+These signals are a good guess, not a certainty. A photo carousel with a "Next" button, for example, looks the same as a pagination control. When the navigation of a website is ambiguous, pass a function that returns the URL you want:
+
+```python
+def next_results_page(page):
+    # Return the URL of the next page, or None on the last page
+    return page.css('nav.pagination a.next::attr(href)').get()
+
+with FetcherSession() as session:
+    for page in session.paginate('https://example.com/homes/for-sale', next_url=next_results_page):
+        for home in page.css('article.property-card'):
+            print(home.css('a.property-link::attr(href)').get())
+```
+
+The function can return an absolute URL or a URL relative to the page. Its result is held to the same rules as a detected link, so a URL on another origin stops the traversal. It has to be a regular function, also when the session is asynchronous.
+
+#### Request arguments while paginating
+
+- **headers** and **cookies** are sent with every page, in addition to the ones the session already has.
+- **params** are sent with the first page only. The next pages have their query string in their URL.
+- **follow_redirects** and **max_redirects** can't be used to make it follow redirects: `follow_redirects` accepts `False` only, and `max_redirects` isn't accepted.
+- **Referer**: `paginate()` doesn't set the previous page as the referer. Every page is sent with the referer `get()` sends, which is the Google referer when `stealthy_headers` is enabled (the default). To send your own, add a `Referer` to `headers`, and it will be sent with every page.
+- **retries**: A page is one `get()` call, so `page_limit` counts pages, not attempts. With `retries=3`, a page whose request keeps failing, with a timeout or a connection error, is tried three times before the error is raised to your code. A page that answers with an error status is not tried again.
+- **selector_config**: The `adaptive_domain` option can't be used while paginating, in the call or in the session, because it replaces the URL of every response.
+- **proxy_rotator** is an argument of the session, not of `paginate()`. When the session has one, the rotator chooses the proxy of every page, as it does for the other requests of the session.
+- Other `curl_cffi` arguments, which `get()` passes on as they are, are not accepted by `paginate()`.
+
+!!! note "Notes:"
+
+    1. URLs are compared as they are written, so `?page=2&sort=price` and `?sort=price&page=2` are two different pages. For the same reason, write the first URL the way the website writes its own links, including the `www.` part and, for an internationalized domain, its `xn--` form if the links use it.<br/>
+    2. If you leave the loop early with `break`, nothing else is requested, and there is nothing to close. The session stays usable after a traversal, however it ended.<br/>
+    3. One step runs at a time. Asking the same iterator for another page while it's fetching one raises a `RuntimeError`.
+
 ## Examples
 Some well-rounded examples to aid newcomers to Web Scraping
 
@@ -325,33 +439,57 @@ with open(file='main_cover.png', mode='wb') as f:
 
 ### Pagination Handling
 
+When the listing links to its next page, let the session follow the links with [paginate()](#pagination):
+
 ```python
-from scrapling.fetchers import Fetcher
+from scrapling.fetchers import FetcherSession
 
 def scrape_all_pages():
-    base_url = 'https://example.com/products?page={}'
-    page_num = 1
     all_products = []
-    
-    while True:
-        # Get current page
-        page = Fetcher.get(base_url.format(page_num))
-        
-        # Find products
-        products = page.css('.product')
-        if not products:
-            break
-            
-        # Process products
-        for product in products:
-            all_products.append({
-                'name': product.css('.name::text').get(),
-                'price': product.css('.price::text').get()
-            })
-            
-        # Next page
-        page_num += 1
-        
+
+    with FetcherSession() as session:
+        pages = session.paginate('https://example.com/products', page_limit=20)
+        for page in pages:
+            # Process products
+            for product in page.css('.product'):
+                all_products.append({
+                    'name': product.css('.name::text').get(),
+                    'price': product.css('.price::text').get()
+                })
+
+        # 'no_next_page' means the last page was reached
+        if pages.stop_reason != 'no_next_page':
+            print(f'Stopped early: {pages.stop_reason}')
+
+    return all_products
+```
+
+When there is no link to follow, and the page number is only in the URL, build the URLs yourself and keep the loop bounded:
+
+```python
+from scrapling.fetchers import FetcherSession
+
+def scrape_numbered_pages(max_pages=20):
+    base_url = 'https://example.com/products?page={}'
+    all_products = []
+
+    with FetcherSession() as session:
+        for page_num in range(1, max_pages + 1):
+            # Get current page
+            page = session.get(base_url.format(page_num))
+
+            # Find products
+            products = page.css('.product')
+            if not products:
+                break
+
+            # Process products
+            for product in products:
+                all_products.append({
+                    'name': product.css('.name::text').get(),
+                    'price': product.css('.price::text').get()
+                })
+
     return all_products
 ```
 
