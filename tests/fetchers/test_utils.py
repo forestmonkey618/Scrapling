@@ -281,6 +281,21 @@ class TestConstructProxyDict:
             construct_proxy_dict({"invalid": "structure"})
 
 
+CHROME_ON_MACOS = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/150.0.0.0 Safari/537.36"
+)
+
+FIREFOX_ON_WINDOWS = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0"
+
+OS_TOKENS = {
+    "linux": "X11; Linux",
+    "macos": "Macintosh",
+    "windows": "Windows NT",
+}
+
+
 class TestFingerprintFunctions:
     """Test fingerprint generation functions"""
 
@@ -340,6 +355,162 @@ class TestFingerprintFunctions:
         monkeypatch.setattr(fingerprints, "MINIMUM_VERSION", 9999)
 
         assert "Chrome/" in generate_headers(browser_mode=True)["User-Agent"]
+
+    def test_unavailable_minimum_is_requested_strictly(self, monkeypatch):
+        """Retry with the same browser, OS, and device when strict matching fails."""
+        calls = []
+
+        class FakeHeaderGenerator:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                calls.append(kwargs)
+
+            def generate(self):
+                if any(b.min_version for b in self.kwargs["browser"]):
+                    if self.kwargs.get("strict"):
+                        raise ValueError("No matching headers")
+                    return {"User-Agent": FIREFOX_ON_WINDOWS}
+                return {"User-Agent": CHROME_ON_MACOS}
+
+        monkeypatch.setattr(fingerprints, "HeaderGenerator", FakeHeaderGenerator)
+        monkeypatch.setattr(fingerprints, "get_os_name", lambda: "macos")
+        monkeypatch.setattr(fingerprints, "driven_browser_version", lambda *args: None)
+
+        assert generate_headers(browser_mode=True)["User-Agent"] == CHROME_ON_MACOS
+
+        first, fallback = calls
+        assert first["strict"] is True
+        assert [(b.name, b.min_version) for b in first["browser"]] == [("chrome", fingerprints.MINIMUM_VERSION)]
+        assert [(b.name, b.min_version) for b in fallback["browser"]] == [("chrome", None)]
+        assert (
+            (fallback["os"], fallback["device"])
+            == (first["os"], first["device"])
+            == (
+                "macos",
+                "desktop",
+            )
+        )
+
+    @pytest.mark.parametrize("os_name", ["linux", "macos", "windows"])
+    def test_unavailable_minimum_keeps_the_browser_and_the_os(self, monkeypatch, os_name):
+        """The fallback must retain the requested Chrome browser and desktop OS."""
+        monkeypatch.setattr(fingerprints, "get_os_name", lambda: os_name)
+        monkeypatch.setattr(fingerprints, "MINIMUM_VERSION", 9999)
+
+        for _ in range(25):
+            useragent = generate_headers(browser_mode=True)["User-Agent"]
+
+            assert "Chrome/" in useragent
+            assert OS_TOKENS[os_name] in useragent
+            assert "Edg/" not in useragent
+
+    def test_normal_browser_and_http_modes_use_strict_constraints(self, monkeypatch):
+        """Browser and HTTP modes pass their normal browser and OS constraints strictly."""
+        calls = []
+
+        class FakeHeaderGenerator:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                calls.append(kwargs)
+
+            def generate(self):
+                useragent = CHROME_ON_MACOS if len(self.kwargs["browser"]) == 1 else FIREFOX_ON_WINDOWS
+                return {"User-Agent": useragent}
+
+        monkeypatch.setattr(fingerprints, "HeaderGenerator", FakeHeaderGenerator)
+        monkeypatch.setattr(fingerprints, "get_os_name", lambda: "macos")
+        monkeypatch.setattr(fingerprints, "driven_browser_version", lambda *args: None)
+
+        assert generate_headers(browser_mode=True)["User-Agent"] == CHROME_ON_MACOS
+        assert generate_headers(browser_mode=False)["User-Agent"] == FIREFOX_ON_WINDOWS
+
+        browser_mode, http_mode = calls
+        assert browser_mode["strict"] is True
+        assert [(b.name, b.min_version) for b in browser_mode["browser"]] == [("chrome", fingerprints.MINIMUM_VERSION)]
+        assert (browser_mode["os"], browser_mode["device"]) == ("macos", "desktop")
+        assert http_mode["strict"] is True
+        assert [(b.name, b.min_version) for b in http_mode["browser"]] == [
+            ("chrome", fingerprints.MINIMUM_VERSION),
+            ("firefox", 147),
+            ("edge", 145),
+        ]
+        assert (http_mode["os"], http_mode["device"]) == (fingerprints.DESKTOP_OS, "desktop")
+
+    def test_android_fallback_preserves_supported_mobile_constraints(self, monkeypatch):
+        """Android fallback retains Chrome and the supported mobile OS/device pair."""
+        calls = []
+        android_useragent = (
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36"
+        )
+
+        class FakeHeaderGenerator:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                calls.append(kwargs)
+
+            def generate(self):
+                if any(browser.min_version for browser in self.kwargs["browser"]):
+                    if self.kwargs.get("strict"):
+                        raise ValueError("No matching headers")
+                    return {"User-Agent": FIREFOX_ON_WINDOWS}
+                return {"User-Agent": android_useragent}
+
+        monkeypatch.setattr(fingerprints, "HeaderGenerator", FakeHeaderGenerator)
+        monkeypatch.setattr(fingerprints, "get_os_name", lambda: "android")
+        monkeypatch.setattr(fingerprints, "MINIMUM_VERSION", 9999)
+        monkeypatch.setattr(fingerprints, "driven_browser_version", lambda *args: None)
+
+        assert generate_headers(browser_mode=True)["User-Agent"] == android_useragent
+
+        first, fallback = calls
+        assert first["strict"] is True
+        assert [(b.name, b.min_version) for b in first["browser"]] == [("chrome", 9999)]
+        assert [(b.name, b.min_version) for b in fallback["browser"]] == [("chrome", None)]
+        assert (first["os"], first["device"]) == ("android", "mobile")
+        assert (fallback["os"], fallback["device"]) == ("android", "mobile")
+        assert "strict" not in fallback
+
+    def test_unknown_os_keeps_supported_os_and_device_constraints(self, monkeypatch):
+        """An unknown OS passes all BrowserForge-supported OS and device constraints."""
+        calls = []
+
+        class FakeHeaderGenerator:
+            def __init__(self, **kwargs):
+                calls.append(kwargs)
+
+            def generate(self):
+                return {"User-Agent": CHROME_ON_MACOS}
+
+        monkeypatch.setattr(fingerprints, "HeaderGenerator", FakeHeaderGenerator)
+        monkeypatch.setattr(fingerprints, "get_os_name", lambda: SUPPORTED_OPERATING_SYSTEMS)
+        monkeypatch.setattr(fingerprints, "driven_browser_version", lambda *args: None)
+
+        assert generate_headers(browser_mode=True)["User-Agent"] == CHROME_ON_MACOS
+
+        assert calls[0]["strict"] is True
+        assert calls[0]["os"] == SUPPORTED_OPERATING_SYSTEMS
+        assert calls[0]["device"] == fingerprints.SUPPORTED_DEVICES
+
+    def test_driven_chromium_version_rewrite_is_deterministic(self, monkeypatch):
+        """Rewrite a deterministic Chrome User-Agent to the driven Chromium version."""
+        calls = []
+
+        class FakeHeaderGenerator:
+            def __init__(self, **kwargs):
+                calls.append(kwargs)
+
+            def generate(self):
+                return {"User-Agent": CHROME_ON_MACOS}
+
+        monkeypatch.setattr(fingerprints, "HeaderGenerator", FakeHeaderGenerator)
+        monkeypatch.setattr(fingerprints, "get_os_name", lambda: "macos")
+        monkeypatch.setattr(fingerprints, "driven_browser_version", lambda *args: 999)
+
+        assert generate_headers(browser_mode=True)["User-Agent"] == CHROME_ON_MACOS.replace(
+            "Chrome/150.0.0.0", "Chrome/999.0.0.0"
+        )
+        assert calls[0]["strict"] is True
 
     @pytest.mark.parametrize("os_name", ["linux", "macos", "windows"])
     def test_generate_headers_desktop_os_stays_desktop(self, monkeypatch, os_name):

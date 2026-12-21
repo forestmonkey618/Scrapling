@@ -79,7 +79,7 @@ def generate_headers(browser_mode: bool | str = False) -> Dict:
     if not browser_mode:
         browsers.extend([Browser(name="firefox", min_version=147), Browser(name="edge", min_version=145)])
     try:
-        headers = HeaderGenerator(browser=browsers, os=os_name, device=device).generate()
+        headers = HeaderGenerator(browser=browsers, os=os_name, device=device, strict=True).generate()
     except ValueError:
         headers = HeaderGenerator(
             browser=[Browser(name=b.name) for b in browsers], os=os_name, device=device
