@@ -15,6 +15,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  UV_VERSION: "0.14.0"
+  # Only use the interpreter from actions/setup-python: uv must never download or substitute another Python.
+  UV_PYTHON_DOWNLOADS: never
+  UV_PYTHON_PREFERENCE: only-system
+
 jobs:
   non-browser-tests:
     name: Non-browser tests (Python 3.11)
@@ -28,17 +34,33 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
+        id: python
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
-      - name: Install test environment
+      - name: Install uv and check the lockfile
         run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install -e '.[ai,shell]' -r tests/requirements.txt 'playwright==1.62.0' 'patchright==1.62.1'
+          python -m pip install --disable-pip-version-check "uv==$UV_VERSION"
+          uv --version
+          uv lock --check
+          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
+
+      - name: Cache uv downloads
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.UV_CACHE_DIR }}
+          key: uv-${{ runner.os }}-${{ runner.arch }}-py3.11-uv${{ env.UV_VERSION }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            uv-${{ runner.os }}-${{ runner.arch }}-py3.11-uv${{ env.UV_VERSION }}-
+
+      - name: Install test environment
+        env:
+          UV_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: uv sync --locked --extra ai --extra shell --group test --no-default-groups
 
       - name: Check dependency consistency
-        run: .venv/bin/python -m pip check
+        run: uv pip check --python .venv/bin/python
 
       - name: Run non-browser tests
         run: .venv/bin/python -m pytest tests -m "not browser" -q --no-header -p no:cacheprovider
