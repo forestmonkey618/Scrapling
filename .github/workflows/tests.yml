@@ -35,6 +35,12 @@ concurrency:
   group: ${{github.workflow}}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  UV_VERSION: "0.14.0"
+  # Only use the interpreter from actions/setup-python: uv must never download or substitute another Python.
+  UV_PYTHON_DOWNLOADS: never
+  UV_PYTHON_PREFERENCE: only-system
+
 jobs:
   tests:
     timeout-minutes: 60
@@ -60,29 +66,52 @@ jobs:
           env:
             TOXENV: py313
 
+    env:
+      TOXENV: ${{ matrix.env.TOXENV }}
+
     steps:
     - uses: actions/checkout@v6
 
     - name: Set up Python ${{ matrix.python-version }}
+      id: python
       uses: actions/setup-python@v6
       with:
         python-version: ${{ matrix.python-version }}
-        cache: 'pip'
-        cache-dependency-path: |
-          pyproject.toml
-          tox.ini
 
-    - name: Install all browsers dependencies
+    - name: Install uv and check the lockfile
       run: |
-        python3 -m pip install --upgrade pip
-        python3 -m pip install playwright==1.62.0 patchright==1.62.1
+        python -m pip install --disable-pip-version-check "uv==$UV_VERSION"
+        uv --version
+        uv lock --check
+        echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
 
-    - name: Get Playwright version
-      id: playwright-version
+    - name: Retrieve uv downloads from cache if any
+      id: uv-cache
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ env.UV_CACHE_DIR }}
+        key: uv-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python-version }}-uv${{ env.UV_VERSION }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('pyproject.toml', 'tox.ini') }}
+        # Only downloaded artifacts are reused; every install below still follows uv.lock exactly.
+        restore-keys: |
+          uv-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python-version }}-uv${{ env.UV_VERSION }}-
+
+    - name: Install tox from the lockfile
+      env:
+        UV_PYTHON: ${{ steps.python.outputs.python-path }}
       run: |
-        PLAYWRIGHT_VERSION=$(python3 -c "import importlib.metadata; print(importlib.metadata.version('playwright'))")
-        echo "version=$PLAYWRIGHT_VERSION" >> $GITHUB_OUTPUT
-        echo "Playwright version: $PLAYWRIGHT_VERSION"
+        uv sync --locked --only-group tox --no-default-groups --no-install-project
+        echo "TOX_UV_PATH=$(command -v uv)" >> "$GITHUB_ENV"
+
+    - name: Create the locked test environment
+      env:
+        SETUP_PYTHON: ${{ steps.python.outputs.python-path }}
+      run: |
+        .venv/bin/tox -e "$TOXENV" --notest
+        uv pip check --python ".tox/$TOXENV/bin/python"
+        expected="$("$SETUP_PYTHON" -c 'import platform; print(platform.python_version())')"
+        actual="$(".tox/$TOXENV/bin/python" -c 'import platform; print(platform.python_version())')"
+        echo "setup-python: $expected, tox environment: $actual"
+        test "$actual" = "$expected"
 
     - name: Retrieve Playwright browsers from cache if any
       id: playwright-cache
@@ -92,38 +121,52 @@ jobs:
           ~/.cache/ms-playwright
           ~/Library/Caches/ms-playwright
           ~/.ms-playwright
-        key: ${{ runner.os }}-playwright-${{ steps.playwright-version.outputs.version }}-v1
+        key: ${{ runner.os }}-${{ runner.arch }}-playwright-${{ hashFiles('uv.lock') }}
         restore-keys: |
-          ${{ runner.os }}-playwright-${{ steps.playwright-version.outputs.version }}-
-          ${{ runner.os }}-playwright-
+          ${{ runner.os }}-${{ runner.arch }}-playwright-
 
     - name: Install Playwright browsers
       run: |
         echo "Cache hit: ${{ steps.playwright-cache.outputs.cache-hit }}"
-        if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
-          python3 -m playwright install chromium
-        else
-          echo "Skipping install - using cached Playwright browsers"
-        fi
-        python3 -m playwright install-deps chromium
+        # Always run, even on a cache hit: it does nothing when the locked browsers are present.
+        ".tox/$TOXENV/bin/python" -m playwright install chromium
+        ".tox/$TOXENV/bin/python" -m playwright install-deps chromium
 
-    - name: Retrieve tox environments from cache if any
-      id: tox-cache
-      uses: actions/cache/restore@v5
-      with:
-        path: .tox
-        # Include python version and os in the cache key
-        key: tox-v1-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'tox.ini') }}
-        restore-keys: |
-          tox-v1-${{ runner.os }}-py${{ matrix.python-version }}-
-          tox-v1-${{ runner.os }}-
+    - name: Check that Playwright and Patchright can launch Chromium
+      run: |
+        ".tox/$TOXENV/bin/python" - <<'EOF'
+        import json
+        from pathlib import Path
 
-    - name: Install tox
-      run: pip install -U tox
+        import patchright
+        import playwright
+        from patchright.sync_api import sync_playwright as sync_patchright
+        from playwright.sync_api import sync_playwright
+
+
+        def chromium_revisions(package):
+            manifest = Path(package.__file__).parent / "driver" / "package" / "browsers.json"
+            browsers = json.loads(manifest.read_text())["browsers"]
+            return {b["name"]: b["revision"] for b in browsers if b["name"] in ("chromium", "chromium-headless-shell")}
+
+
+        needed, patched = chromium_revisions(playwright), chromium_revisions(patchright)
+        print(f"Playwright needs {needed}, Patchright needs {patched}")
+        if needed != patched:
+            raise SystemExit("Playwright and Patchright need different Chromium revisions")
+
+        for name, factory in (("Playwright", sync_playwright), ("Patchright", sync_patchright)):
+            with factory() as driver:
+                # channel="chromium" is what Scrapling launches; a plain launch() uses the headless shell.
+                for options in ({"channel": "chromium"}, {}):
+                    browser = driver.chromium.launch(**options)
+                    print(f"{name} launched {options.get('channel', 'headless shell')} {browser.version}")
+                    browser.close()
+        EOF
 
     - name: Run tests
       env: ${{ matrix.env }}
-      run: tox
+      run: .venv/bin/tox -e "$TOXENV"
 
     - name: Save Playwright browsers to cache
       if: github.ref == 'refs/heads/main' && steps.playwright-cache.outputs.cache-hit != 'true'
@@ -135,9 +178,9 @@ jobs:
           ~/.ms-playwright
         key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
 
-    - name: Save tox environments to cache
-      if: github.ref == 'refs/heads/main' && steps.tox-cache.outputs.cache-hit != 'true'
+    - name: Save uv downloads to cache
+      if: github.ref == 'refs/heads/main' && steps.uv-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v5
       with:
-        path: .tox
-        key: ${{ steps.tox-cache.outputs.cache-primary-key }}
+        path: ${{ env.UV_CACHE_DIR }}
+        key: ${{ steps.uv-cache.outputs.cache-primary-key }}

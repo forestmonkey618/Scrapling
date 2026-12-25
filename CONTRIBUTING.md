@@ -77,24 +77,64 @@ Please follow these coding conventions as we do when writing code for Scrapling:
    git checkout dev
    ```
 
-2. Create a virtual environment and install dependencies:
+2. Install [uv](https://docs.astral.sh/uv/) 0.14.0. The project requires this exact version (`required-version` in `pyproject.toml`), so other versions refuse to run here:
    ```bash
-   python -m venv .venv
+   pipx install "uv==0.14.0"
+   # or the standalone installer (macOS/Linux):
+   curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh
+   ```
+   If your standalone installation is a different version, run `uv self update 0.14.0`. Don't install uv into the project's `.venv`, because `uv sync` removes packages that aren't part of the selected profile.
+
+3. Create a development environment from `uv.lock` with all extras and the test, code quality, and tox/pre-commit tools. Scrapling itself is installed in editable mode. The lock covers Python 3.10 to 3.13; add `--python 3.13`, for example, to choose a version:
+   ```bash
+   uv sync --locked --all-extras --group test --group quality --group tox --no-default-groups
    source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-   pip install -e ".[all]"
-   pip install -r tests/requirements.txt
    ```
 
-3. Install browser dependencies:
+4. Install browser dependencies:
    ```bash
    scrapling install
    ```
 
-4. Set up pre-commit hooks:
+5. Set up pre-commit hooks:
    ```bash
-   pip install pre-commit
    pre-commit install
    ```
+
+### Dependency management
+
+`uv.lock` records the exact versions used for development and CI on Python 3.10, 3.11, 3.12, and 3.13. It doesn't change what Scrapling's users install: the version ranges in `[project]` stay as they are, and the tools listed in `[dependency-groups]` aren't part of the published package.
+
+Each profile below matches a CI job or task. `uv sync` makes `.venv` match the chosen profile, so switching profiles installs and removes packages. To keep several side by side, set `UV_PROJECT_ENVIRONMENT` (for example, `UV_PROJECT_ENVIRONMENT=.venv-quality`).
+
+| Profile      | Install command                                                              | Used for                                  |
+|--------------|------------------------------------------------------------------------------|-------------------------------------------|
+| Test         | `uv sync --locked --extra ai --extra shell --group test --no-default-groups` | `Development tests` workflow              |
+| Code quality | `uv sync --locked --all-extras --group quality --no-default-groups`          | `Code Quality` workflow                   |
+| Tox          | `uv sync --locked --only-group tox --no-default-groups --no-install-project` | `Tests` workflow and running tox locally  |
+| Build        | `uv sync --locked --only-group build --no-default-groups --no-install-project` | `uv build --no-build-isolation`         |
+
+A plain `uv build` also works: its isolated build environment uses the same pinned build tools (`build-constraint-dependencies` in `pyproject.toml`).
+
+With the code quality profile (or the development environment above), you can run the same checks as the `Code Quality` workflow, which uses Python 3.10:
+```bash
+bandit -r -c .bandit.yml scrapling/
+ruff check scrapling/
+ruff format --check scrapling/
+vermin -t=3.10- --violations --eval-annotations --no-tips scrapling/
+mypy scrapling/
+pyright scrapling/
+```
+
+**Checking and updating the lockfile**
+
+- `uv lock --check` verifies that `uv.lock` matches `pyproject.toml`. The `Tests`, `Development tests`, and `Code Quality` workflows run it and fail if it doesn't.
+- After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock` with your change. Unaffected packages keep their locked versions.
+- Upgrade deliberately, one package at a time: `uv lock --upgrade-package <name>`, then review the `uv.lock` diff and run the tests and quality checks. Don't run a blanket `uv lock --upgrade` as part of an unrelated change.
+- To move to a new uv version, update `required-version` in `pyproject.toml`, `UV_VERSION` in those three workflows, and this guide together.
+- `tests/requirements.txt` is a legacy compatibility file; CI doesn't install from it. Until it's removed, keep the requirements it shares with the `test` dependency group consistent.
+
+**What the lock doesn't cover:** pre-commit hook environments (pre-commit builds them from `.pre-commit-config.yaml`), operating system packages (such as those added by `playwright install-deps`), browser binaries, and CI runner images, including the Python patch release. The lock makes the Python dependencies repeatable, not the whole system.
 
 ### Tips
 
@@ -109,7 +149,7 @@ pip3 install git+https://github.com/D4Vinci/Scrapling.git@dev
 ```
 
 ## Tests
-Scrapling includes a comprehensive test suite you can run with pytest. First, install all libraries and `pytest-plugins` listed in `tests/requirements.txt`. Then, running the tests will result in an output like this:
+Scrapling includes a comprehensive test suite you can run with pytest. First, set up the environment from [Getting started](#getting-started) (or the test profile from [Dependency management](#dependency-management)), which includes the required `pytest` plugins. Then, running the tests will result in an output like this:
    ```bash
    $ pytest tests -m "not asyncio and not browser" -n auto
    =============================== test session starts ===============================
@@ -136,6 +176,15 @@ pytest tests/ -m "not asyncio and not browser" -n auto
 # Browser tests (sequential)
 pytest tests/ -m "browser"
 pytest tests/ -m "asyncio and not browser"
+```
+
+To run the full suite the way the `Tests` workflow does, including the browser tests, use tox. Every tox environment is installed from `uv.lock`:
+```bash
+uv sync --locked --only-group tox --no-default-groups --no-install-project  # Skip if you followed "Getting started"
+source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+tox -e py311 --notest                                              # Create .tox/py311
+.tox/py311/bin/python -m playwright install --with-deps chromium   # On Windows: .tox\py311\Scripts\python
+tox -e py311                                                       # Browser, asyncio, then parallel tests
 ```
 
 Bonus: You can also see the test coverage with the `pytest` plugin below
