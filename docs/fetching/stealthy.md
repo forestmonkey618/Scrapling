@@ -225,6 +225,45 @@ The file does not contain `sessionStorage`, open tabs or browser settings. Savin
 - **Memory efficiency**: Better resource usage compared to launching new browsers with each fetch.
 
 
+### Pagination
+
+A browser session can go through the pages of a listing with the same `paginate()` the HTTP sessions have, with one important difference: since a page in a browser can navigate on its own, every step runs through a navigation guard that confines it to the origin of the listing and stops everything else **before any request is sent**.
+
+```python
+from scrapling.fetchers import StealthySession
+
+with StealthySession(headless=True, additional_args={'service_workers': 'block'}) as session:
+    pages = session.paginate('https://example.com/products', page_limit=5)
+    for page in pages:
+        print(page.url, len(page.css('.product')))
+
+    print(pages.stop_reason)  # Why it stopped: 'no_next_page', 'page_limit', ...
+```
+
+With `AsyncStealthySession` it's the same call with `async for`.
+
+It takes the same arguments as the HTTP `paginate()` from the [static fetching docs](static.md#pagination): `url`, `page_limit` (default 10), `page_delay` (default 1 second), `next_url` (a function that takes a page and returns the URL of the next page, or `None`), and `detect_duplicate_content` (default `True`). The supported fetch options are `load_dom`, `pierce_shadow`, `wait`, `network_idle`, `timeout`, `disable_resources`, `wait_selector`, `wait_selector_state`, `selector_config` and `blocked_domains`; anything else raises `TypeError` before any request.
+
+Two settings are required:
+
+- `additional_args={'service_workers': 'block'}` on the session. A service worker could answer the requests of the listing itself, out of sight of the guard, so `paginate()` refuses to run with the effective value being anything else and raises a `ValueError` that says so. Other `additional_args` keys are limited to a safe set (`color_scheme`, `viewport`, `locale` and friends), and custom headers are not accepted while paginating.
+- A locally launched browser. `cdp_url`, `proxy_rotator`, `solve_cloudflare`, `page_setup`, `page_action`, `init_script`, `executable_path`, `extra_flags` and a session `proxy` are rejected, because the guard cannot vouch for what it does not control.
+
+The differences from the HTTP sessions, on purpose:
+
+- **Sessions only.** The fetcher classes don't have it, and neither does `FetcherSession`'s counterpart here.
+- **Quarantined pages.** The page of every step, and anything it opens, is closed when the step ends and is never handed back to the tab pool. Cookies shared through the browser context survive between steps, so a listing behind a login keeps working; tab-local state, like `sessionStorage` and page variables, is lost between pages.
+- **No concurrency during a step.** While a guarded step is fetching, the session refuses to do anything else: `fetch()`, `close_pages()`, `close()` and starting another traversal all raise `RuntimeError` until the step finishes. Requests outside of a traversal are unaffected and still run concurrently.
+- **Fail closed.** If the guard cannot install, cannot classify, or cannot clean up, the navigation is stopped rather than sent, or the session is marked unusable. A page that is open in the context and belongs to nobody (not the pool, not the step) stops the traversal before anything is requested. A session that refuses cleanup raises `RuntimeError` on every later call; discard it and create a new one.
+- **Navigation is confined, not just network requests.** A script-initiated navigation (`location.href = ...`, `location.replace()`) or a meta refresh to another origin, a popup, or a new tab opened by the page is blocked before any request is sent there, and the popup is closed when the step ends. Same-document URL changes (`history.pushState()` and friends) are not interfered with.
+- **Redirects are not followed**, as with the HTTP sessions. A page that answers with a 3xx ends the traversal, and a redirect target is never requested.
+- **A blocked navigation is a single attempt**, not a retry loop. The `stop_reason` values are the same (`'no_next_page'`, `'page_limit'`, `'loop'`, `'invalid_next_url'`, `'cross_origin'`, `'redirect'`, `'http_status'`, `'error'`); a navigation blocked by the guard ends the traversal too, reporting as `'cross_origin'` or `'redirect'`, and the blocked URL never appears on the network.
+- **`next_page_url()` only yields same-origin URLs**, as documented for the HTTP sessions. A cross-origin URL returned by your own `next_url` function stops the traversal with `'cross_origin'`, and the URL is never requested.
+
+!!! note
+
+    Leaving the loop early with `break` doesn't request anything else, and the session stays usable after the traversal, however it ended. One step runs at a time, and asking the same iterator for another page while one is in flight raises a `RuntimeError` — the traversal and the browser talk to each other over one connection.
+
 ## Examples
 It's easier to understand with examples, so let's take a look.
 
