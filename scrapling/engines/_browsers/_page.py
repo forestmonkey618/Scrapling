@@ -90,6 +90,19 @@ class PagePool:
             if page_info in self.pages:
                 self.pages.remove(page_info)
 
+    def remove_page_object(self, page: SyncPage | AsyncPage) -> bool:
+        """Forget the entry, if any, whose page is `page` by identity.
+
+        Lets a caller that owns a page object (for example a guarded pagination step) retire it from the
+        pool without going through ``PageInfo`` bookkeeping. Returns ``True`` when an entry was removed.
+        """
+        with self._lock:
+            for page_info in list(self.pages):
+                if page_info.page is page:
+                    self.pages.remove(page_info)
+                    return True
+            return False
+
     def clear(self) -> List[PageInfo[SyncPage] | PageInfo[AsyncPage]]:
         """Forget every page and return them so the caller can close them"""
         with self._lock:

@@ -46,6 +46,20 @@ StopReason = Literal[
 ]
 NextUrl = Callable[[Response], Optional[str]]
 
+
+class _BlockedNavigation(Exception):
+    """Internal: a transport intentionally blocked a navigation before it was transmitted.
+
+    Browser guards raise this to end the traversal with a deterministic terminal stop reason instead of an
+    error, without fabricating a `Response`. Static sessions never raise it.
+    """
+
+    def __init__(self, reason: StopReason, detail: str) -> None:
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+
+
 # URL parsers disagree about ASCII whitespace, control characters and backslashes: one drops them, another
 # encodes them, a third reads a backslash as a slash. A URL holding any of them is never requested, so the URL
 # that was checked is the URL that is sent.
@@ -417,6 +431,10 @@ class Paginator(_PaginatorBase, Iterator[Response]):
                 response = self._fetch(step.url, **step.options)
                 if traversal.accept(response, _monotonic()):
                     return response
+        except _BlockedNavigation as error:
+            # A browser guard blocked the navigation on purpose: a terminal stop, not an exception to the caller
+            traversal._stop(error.reason, error.detail)
+            raise StopIteration from None
         except StopIteration as error:
             # Raised from here, it would pass for the end of the pages. Generators rule the same way
             traversal.fail()
@@ -454,6 +472,10 @@ class AsyncPaginator(_PaginatorBase, AsyncIterator[Response]):
                 response = await cast(Awaitable[Response], self._fetch(step.url, **step.options))
                 if traversal.accept(response, _monotonic()):
                     return response
+        except _BlockedNavigation as error:
+            # A browser guard blocked the navigation on purpose: a terminal stop, not an exception to the caller
+            traversal._stop(error.reason, error.detail)
+            raise StopAsyncIteration from None
         except StopAsyncIteration as error:
             # Raised from here, it would pass for the end of the pages. Asynchronous generators rule the same way
             traversal.fail()
