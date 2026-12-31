@@ -1,5 +1,6 @@
 from time import time
 from pathlib import Path
+from threading import RLock
 from asyncio import CancelledError, Lock, sleep as asyncio_sleep
 from contextlib import contextmanager, asynccontextmanager, suppress
 
@@ -46,6 +47,77 @@ from scrapling.core._types import (
 from scrapling.engines.constants import STEALTH_ARGS, HARMFUL_ARGS, DEFAULT_ARGS
 
 
+class _PaginationGate:
+    """Mutual exclusion between one guarded pagination step and any other operation on the session.
+
+    A guarded step — its setup, the navigation, the extraction of the response and its cleanup — holds the
+    gate exclusively. While it is held, no ordinary operation (a fetch, closing pages, closing the session,
+    saving or loading the state) may start, and a guarded step may not start while an ordinary operation is
+    in flight. A guarded step and another guarded step exclude each other as well. When no guarded step is
+    running, ordinary operations behave exactly as they did before.
+    """
+
+    def __init__(self, asynchronous: bool = False) -> None:
+        self.asynchronous = asynchronous
+        self._lock = None if asynchronous else RLock()
+        self._exclusive = False
+        self._active = 0
+
+    @property
+    def exclusive(self) -> bool:
+        return self._exclusive
+
+    def acquire_exclusive(self) -> None:
+        if self.asynchronous:
+            if self._exclusive or self._active:
+                raise RuntimeError(
+                    "Browser session is busy with another operation; wait for it to finish before starting a guarded pagination step"
+                )
+            self._exclusive = True
+            return
+        with self._lock:  # type: ignore[arg-type]
+            if self._exclusive or self._active:
+                raise RuntimeError(
+                    "Browser session is busy with another operation; wait for it to finish before starting a guarded pagination step"
+                )
+            self._exclusive = True
+
+    def release_exclusive(self) -> None:
+        if self.asynchronous:
+            self._exclusive = False
+            return
+        with self._lock:  # type: ignore[arg-type]
+            self._exclusive = False
+
+    def enter_ordinary(self) -> None:
+        if self.asynchronous:
+            if self._exclusive:
+                raise RuntimeError(
+                    "Browser session is busy with a guarded pagination step; wait for it to finish before this operation"
+                )
+            self._active += 1
+            return
+        with self._lock:  # type: ignore[arg-type]
+            if self._exclusive:
+                raise RuntimeError(
+                    "Browser session is busy with a guarded pagination step; wait for it to finish before this operation"
+                )
+            self._active += 1
+
+    def exit_ordinary(self) -> None:
+        if self.asynchronous:
+            self._active -= 1
+            return
+        with self._lock:  # type: ignore[arg-type]
+            self._active -= 1
+
+    def check_not_exclusive(self, operation: str) -> None:
+        if self._exclusive:
+            raise RuntimeError(
+                f"Cannot {operation} while a guarded pagination step is running; wait for the step to finish"
+            )
+
+
 def _add_exception_note(exc: BaseException, note: str) -> None:
     """Attach ``note`` to ``exc``, as ``exc.add_note(note)`` does on Python 3.11+.
 
@@ -83,6 +155,8 @@ class SyncSession:
         self.context: Any = None
         self.browser: Any = None
         self._is_alive = False
+        self._pagination_gate = _PaginationGate()
+        self._pagination_failed = False
 
     def start(self) -> None:
         pass
@@ -94,6 +168,7 @@ class SyncSession:
         """
         if not self._is_alive or self.context is None:
             raise RuntimeError("Session state requires a started browser session without proxy rotation")
+        self._pagination_gate.check_not_exclusive("save the state")
         self.context.storage_state(path=Path(path), indexed_db=True)
 
     def load_state(self, path: str | Path) -> None:
@@ -103,16 +178,19 @@ class SyncSession:
         """
         if not self._is_alive or self.context is None:
             raise RuntimeError("Session state requires a started browser session without proxy rotation")
+        self._pagination_gate.check_not_exclusive("load the state")
         self.context.set_storage_state(path)
 
     def close_pages(self) -> None:
         """Close every open tab in the session's pool. The next request opens a fresh tab."""
+        self._pagination_gate.check_not_exclusive("close pages")
         for page_info in self.page_pool.clear():
             with suppress(Exception):
                 page_info.page.close()
 
     def close(self):  # pragma: no cover
         """Close all resources"""
+        self._pagination_gate.check_not_exclusive("close the session")
         self.network._detach()
         if not self._is_alive:
             return
@@ -307,6 +385,8 @@ class AsyncSession:
         self.browser: Any = None
         self._is_alive = False
         self._lock = Lock()
+        self._pagination_gate = _PaginationGate(asynchronous=True)
+        self._pagination_failed = False
 
     async def start(self) -> None:
         pass
@@ -318,6 +398,7 @@ class AsyncSession:
         """
         if not self._is_alive or self.context is None:
             raise RuntimeError("Session state requires a started browser session without proxy rotation")
+        self._pagination_gate.check_not_exclusive("save the state")
         await self.context.storage_state(path=Path(path), indexed_db=True)
 
     async def load_state(self, path: str | Path) -> None:
@@ -327,10 +408,12 @@ class AsyncSession:
         """
         if not self._is_alive or self.context is None:
             raise RuntimeError("Session state requires a started browser session without proxy rotation")
+        self._pagination_gate.check_not_exclusive("load the state")
         await self.context.set_storage_state(path)
 
     async def close_pages(self) -> None:
         """Close every open tab in the session's pool. The next request opens a fresh tab."""
+        self._pagination_gate.check_not_exclusive("close pages")
         for page_info in self.page_pool.clear():
             try:
                 await cast(AsyncPage, page_info.page).close()
@@ -341,6 +424,7 @@ class AsyncSession:
 
     async def close(self):
         """Close all resources"""
+        self._pagination_gate.check_not_exclusive("close the session")
         self.network._detach()
         if not self._is_alive:  # pragma: no cover
             return

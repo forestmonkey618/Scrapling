@@ -1,0 +1,893 @@
+"""Narrow, request-stage navigation guard for URL-based browser pagination steps.
+
+``paginate()`` of a browser session requests the pages of a listing one after another. Every step runs
+through this guard, which confines the navigation of a step to the origin of the listing and blocks the rest
+*before a request reaches the network*:
+
+- The main-frame navigation of a step may request only the URL the traversal asked for. A redirect (1xx,
+  2xx is not a redirect), a script-initiated navigation, or a meta refresh to anywhere is blocked before
+  transmission. A redirect to another origin ends the traversal as ``cross_origin``, a redirect to the same
+  origin and any other blocked main-frame navigation ends it as ``redirect``.
+- A cross-origin main-frame navigation is never transmitted, whatever initiated it.
+- Subframes and subresources of the page are allowed, including on other origins. Cookies are not part of
+  a subresource's headers we may strip; they follow the browser's usual domain rules. Configured headers
+  (which ``paginate()`` does not let you set in this increment) would be stripped from cross-origin requests.
+- Popups and new-tab targets of a step are treated as popups: their document navigations are blocked, the
+  windows are closed when the step ends. A popup is never a pagination destination.
+- Same-document URL changes (``history.pushState`` and the like) send no request and are not interfered with.
+
+The guard is not a security sandbox. It sees the requests of the step's page and of the targets the page
+opens, and nothing else: it does not hide the browser from the network, and it makes no claim about other
+tabs, other contexts, WebRTC, DNS, or anything that a compromised or hostile browser process could do. What
+it guarantees is that no HTTP request this module is asked to classify is transmitted to a prohibited
+destination, and that pages which served their purpose are not handed back for reuse.
+
+Each guarded step owns its page and its popups. They are closed when the step ends, whatever the outcome,
+and removed from the page pool so a later request never reuses them. The context (and with it the cookies)
+is kept, so a listing that needs a login keeps its session between pages. Tab-local state, such as
+``sessionStorage`` and variables of the page, is lost between pages.
+
+If this module cannot classify a request, or cannot install, run or remove a part of the guard, it fails
+closed: the navigation is stopped rather than continued. This is also why ``paginate()`` refuses to start
+while the session holds pages that are not in the session's page pool.
+"""
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
+
+from scrapling.core.utils import log
+from scrapling.core._types import Mapping
+
+GUARD_ERROR_REASON = "BlockedByClient"
+
+# Options of a browser fetch that ``paginate()`` accepts. Everything else (``proxy``, ``page_setup``,
+# ``page_action``, ``solve_cloudflare``, ``retries``, ``google_search``, ``extra_headers`` and any unknown
+# key) is rejected before pagination starts.
+_ALLOWED_OPTIONS = frozenset(
+    (
+        "load_dom",
+        "pierce_shadow",
+        "wait",
+        "network_idle",
+        "timeout",
+        "disable_resources",
+        "wait_selector",
+        "wait_selector_state",
+        "selector_config",
+        "blocked_domains",
+    )
+)
+
+# Keys allowed in ``additional_args`` when paginating. Everything else is rejected. ``service_workers`` must be
+# ``block``; the settings here carry no credentials and cannot change where requests go.
+_ALLOWED_CONTEXT_ARGS = frozenset(
+    (
+        "service_workers",
+        "color_scheme",
+        "device_scale_factor",
+        "viewport",
+        "screen",
+        "is_mobile",
+        "has_touch",
+        "permissions",
+        "locale",
+        "timezone_id",
+        "ignore_https_errors",
+    )
+)
+
+
+def origin_of(url: str) -> Optional[Tuple[str, str, int]]:
+    """Return the (scheme, host, port) origin of ``url``, or ``None`` when it cannot be determined."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = parts.hostname
+    if not host:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host.lower(), port)
+
+
+def _header_list(headers: Mapping[str, str]) -> List[Dict[str, str]]:
+    """Convert a header mapping to the list-of-objects form the CDP Fetch domain expects."""
+    return [{"name": name, "value": value} for name, value in headers.items()]
+
+
+def _drop_headers(headers: Mapping[str, str], names) -> Dict[str, str]:
+    """Return ``headers`` without the headers whose lowercased name is in ``names``."""
+    return {name: value for name, value in headers.items() if name.lower() not in names}
+
+
+def prepare_pagination(session: Any, options: Mapping[str, Any]) -> Dict[str, Any]:
+    """Check that ``session`` and ``options`` may be used for pagination, or raise.
+
+    Runs before any network activity of the pagination. Raises ``TypeError`` for options ``paginate()`` does
+    not accept, and ``ValueError`` for session configurations that are not supported. The returned mapping is
+    a fresh copy of the accepted options, with the two deviations every guarded step applies (``retries`` of
+    one attempt and no Google referer) already in place.
+    """
+    config = session._config
+    context_options = session._context_options
+
+    unknown = sorted(key for key in options if key not in _ALLOWED_OPTIONS)
+    if unknown:
+        raise TypeError(
+            "paginate() does not support the option(s) "
+            + ", ".join(repr(key) for key in unknown)
+            + ". Supported options: "
+            + ", ".join(sorted(_ALLOWED_OPTIONS))
+        )
+
+    selector_config = options.get("selector_config")
+    if selector_config is not None and not isinstance(selector_config, dict):
+        raise TypeError(f"paginate() requires 'selector_config' to be a dict, got {type(selector_config).__name__}")
+    if "adaptive_domain" in (selector_config or {}):
+        raise ValueError("paginate() does not accept the 'adaptive_domain' option of 'selector_config'")
+
+    if getattr(config, "cdp_url", None):
+        raise ValueError(
+            "paginate() requires a locally launched browser; 'cdp_url' is not supported "
+            "because the endpoint, its policies and its profile are not under this session's control"
+        )
+    if getattr(config, "proxy_rotator", None) is not None:
+        raise ValueError("paginate() does not support 'proxy_rotator'; a single static proxy is supported instead")
+    if getattr(config, "solve_cloudflare", False):
+        raise ValueError("paginate() does not support 'solve_cloudflare'")
+    if getattr(config, "page_setup", None) is not None or getattr(config, "page_action", None) is not None:
+        raise ValueError("paginate() does not support 'page_setup' or 'page_action'")
+    if getattr(config, "init_script", None):
+        raise ValueError("paginate() does not support 'init_script'")
+    if getattr(config, "executable_path", None):
+        raise ValueError("paginate() does not support 'executable_path'; the bundled Chromium must be used")
+    if getattr(config, "extra_flags", None):
+        raise ValueError("paginate() does not support 'extra_flags' because the flags are not verified")
+    if getattr(config, "extra_headers", None):
+        raise ValueError(
+            "paginate() does not support custom headers; 'extra_headers' of the session would be sent to "
+            "every origin the page contacts"
+        )
+
+    session_selector = getattr(config, "selector_config", None) or {}
+    if "adaptive_domain" in session_selector:
+        raise ValueError("paginate() does not accept 'selector_config' with 'adaptive_domain' in the session")
+
+    additional_args = dict(getattr(config, "additional_args", None) or {})
+    unsupported_args = sorted(key for key in additional_args if key not in _ALLOWED_CONTEXT_ARGS)
+    if unsupported_args:
+        raise ValueError(
+            "paginate() does not support the 'additional_args' key(s) "
+            + ", ".join(repr(key) for key in unsupported_args)
+            + ". Allowed keys: "
+            + ", ".join(sorted(_ALLOWED_CONTEXT_ARGS))
+        )
+
+    if dict(context_options).get("extra_http_headers"):
+        # Covers session `extra_headers` and a future or unusual path that put headers on the context
+        raise ValueError("paginate() does not support effective custom headers on the browser context")
+
+    effective_service_workers = dict(context_options).get("service_workers")
+    if effective_service_workers != "block":
+        raise ValueError(
+            "paginate() requires 'service_workers' to be \"block\" on the browser context, "
+            f"either by default of a future version or with additional_args={{'service_workers': 'block'}}; "
+            f"the effective value is {effective_service_workers!r}. A service worker could serve or replace "
+            "the pages of the listing without the guard seeing them"
+        )
+
+    user_data_dir = getattr(config, "user_data_dir", None) or ""
+    if user_data_dir:
+        path = Path(user_data_dir)
+        try:
+            external = path.exists() and any(path.iterdir())
+        except OSError:
+            external = True
+        if external:
+            raise ValueError(
+                f"paginate() does not support the existing profile at {user_data_dir!r}; "
+                "it may contain extensions and other unverified state"
+            )
+
+    merged = dict(options)
+    # A blocked navigation is on purpose, so it is one attempt, not a retry loop; and no fixed Google referer
+    # is sent to the origins a page contacts. Ordinary session.fetch() behavior is unchanged.
+    merged["retries"] = 1
+    merged["google_search"] = False
+    return merged
+
+
+def _page_closed(page: Any) -> bool:
+    """Best-effort check whether a page is closed; a page that cannot be inspected is treated as closed."""
+    try:
+        return bool(page.is_closed())
+    except Exception:
+        return True
+
+
+class GuardStepAborted(RuntimeError):
+    """Internal control-flow exception: a guarded page setup refused the step before navigation.
+
+    ``_fetch_impl`` re-raises this untouched instead of logging it and navigating anyway, so a guard that
+    fails closed actually fails closed. Callers see the guard's failure reason, not this class's message.
+    """
+
+
+def _same_target(a: Any, b: Any) -> bool:
+    """Whether two page objects are wrappers of the same protocol target.
+
+    The browser may hand out different wrappers for one target (the ``page`` event and ``context.pages``
+    can disagree with what ``_get_page`` returned), so identity alone is not enough; the underlying
+    implementation channel is compared as well when both sides expose it.
+    """
+    if a is b:
+        return True
+    impl_a = getattr(a, "_impl_obj", None)
+    impl_b = getattr(b, "_impl_obj", None)
+    return impl_a is not None and impl_a is impl_b
+
+
+class _TargetState:
+    """Per tracked page: the CDP session attached to it, its main frame ID and how far its navigation is."""
+
+    __slots__ = ("page", "cdp", "main_frame_id", "popup", "document_seen")
+
+    def __init__(self, page: Any, cdp: Any, main_frame_id: Optional[str], popup: bool) -> None:
+        self.page = page
+        self.cdp = cdp
+        self.main_frame_id = main_frame_id
+        self.popup = popup
+        self.document_seen = False
+
+
+def _same_origin(url: str, origin: Tuple[str, str, int]) -> bool:
+    request_origin = origin_of(url)
+    return request_origin is not None and request_origin == origin
+
+
+def _block_reason(url: str, origin: Tuple[str, str, int]) -> str:
+    return "redirect" if _same_origin(url, origin) else "cross_origin"
+
+
+class _BaseNavigationGuard:
+    """Bookkeeping and classification shared between the synchronous and asynchronous guards.
+
+    Never raises out of an event listener. Any internal failure is recorded on ``failure`` and, for a
+    request that had to be stopped, the request is failed rather than continued.
+    """
+
+    def __init__(self, session: Any, step_url: str, protected_headers: Tuple[str, ...] = ()) -> None:
+        self.session = session
+        self.origin = origin_of(step_url)
+        if self.origin is None:
+            raise ValueError(f"paginate() cannot guard the origin of {step_url!r}")
+        self.protected_headers = frozenset(name.lower() for name in protected_headers)
+        self.step_page: Any = None
+        self.states: List[_TargetState] = []
+        self.popups: List[Any] = []
+        self.pending: List[Any] = []
+        self.blocked: List[Tuple[str, str, bool]] = []
+        self.failure: Optional[BaseException] = None
+        self._on_page: Any = None
+        self._route_handler: Any = None
+        self._route_installed = False
+        self._listener_installed = False
+        self._preexisting: List[Any] = []
+
+    # ------------------------------------------------------------------ bookkeeping
+
+    def _state_for(self, page: Any) -> Optional[_TargetState]:
+        for state in self.states:
+            if _same_target(state.page, page):
+                return state
+        return None
+
+    def _pool_pages(self) -> List[Any]:
+        return [page_info.page for page_info in list(self.session.page_pool.pages)]
+
+    def _record_block(self, reason: str, url: str, redirected: bool) -> None:
+        self.blocked.append((reason, url, redirected))
+        log.warning(f"Pagination: blocked {url} before it was transmitted ({reason})")
+
+    def record_failure(self, error: BaseException) -> None:
+        if self.failure is None:
+            self.failure = error
+        log.error(f"Pagination: guard failure: {error!r}")
+
+    def last_block(self) -> Optional[Tuple[str, str, bool]]:
+        return self.blocked[-1] if self.blocked else None
+
+    def log_secondary_blocks(self) -> None:
+        """Report navigation attempts by the page itself that were blocked after the page was fetched."""
+        if len(self.blocked) > 1:
+            log.warning(f"Pagination: {len(self.blocked) - 1} blocked navigation(s) initiated by the page itself")
+
+    # ------------------------------------------------------------------ classification
+
+    def _decision(
+        self,
+        state: _TargetState,
+        url: str,
+        resource_type: Optional[str],
+        frame_id: Optional[str],
+        redirected: bool,
+    ) -> Optional[Tuple[str, str]]:
+        """Decide the fate of a request seen at the request stage.
+
+        Returns ``None`` to continue it, or ``(reason, detail)`` to block it before transmission.
+        """
+        if resource_type != "Document":
+            return None
+        if state.popup:
+            # A popup is never a pagination destination; every document in one is blocked
+            reason = _block_reason(url, self.origin)
+            return reason, f"document navigation in a popup blocked before transmission ({url})"
+        if frame_id is None:
+            # A document request whose frame could not be determined is never continued
+            reason = _block_reason(url, self.origin)
+            return reason, f"navigation to {url} blocked before transmission: its frame could not be determined"
+        if frame_id != state.main_frame_id:
+            return None
+        if not _same_origin(url, self.origin):
+            return "cross_origin", f"navigation to {url} blocked before transmission: outside the origin of the listing"
+        if redirected:
+            state.document_seen = True
+            return "redirect", f"redirect to {url} blocked before transmission: redirects are not followed"
+        if state.document_seen:
+            return (
+                "redirect",
+                f"navigation to {url} blocked before transmission: the page tried to navigate away on its own",
+            )
+        state.document_seen = True
+        return None
+
+    # ------------------------------------------------------------------ untracked targets
+
+    def _untracked_decision(self, url: str, resource_type: Optional[str]):
+        """Decide the fate of a request from a target the CDP guard does not track (e.g. a popup it failed to attach to)."""
+        if (resource_type or "").lower() == "document":
+            reason = _block_reason(url, self.origin)
+            return reason, f"document navigation in an untracked target blocked before transmission ({url})"
+        return None
+
+    def _untracked_headers(self, url: str, headers: Mapping[str, str]):
+        if not self.protected_headers:
+            return None
+        if _same_origin(url, self.origin):
+            return None
+        return _drop_headers(dict(headers), self.protected_headers)
+
+    def _new_page(self, page: Any) -> bool:
+        """Note a target the context opened. Returns True when the caller should track it as a popup.
+
+        Targets observed before the step page has claimed its ownership are remembered in ``pending``;
+        ``install_on_page`` then claims them for the step or refuses it. Targets observed afterwards are
+        popups of the step, except the step's own page, which is always tracked with ``install_on_page``.
+        """
+        if self.step_page is not None:
+            if _same_target(page, self.step_page):
+                return False
+            if self._state_for(page) is not None:
+                return False
+            if not any(_same_target(page, popup) for popup in self.popups):
+                self.popups.append(page)
+            return True
+        if self._state_for(page) is not None:
+            return False
+        if not any(_same_target(page, candidate) for candidate in self.pending):
+            self.pending.append(page)
+        return False
+
+    def _preflight_step_page(self, page: Any) -> None:
+        """Refuse the step (fail closed, before any network) if the context holds pages we do not own.
+
+        The browser opens an initial ``about:blank`` page with a persistent context; it is part of the
+        browser, not work of the user, so it is tolerated. Every other page that is not the page about to be
+        used, is not tracked by the guard and is not in the page pool fails the step before any request.
+        """
+        pool_pages = self._pool_pages()
+
+        def tolerated(candidate: Any) -> bool:
+            try:
+                url = candidate.url
+            except Exception:
+                return False
+            return url in ("about:blank", "")
+
+        unrelated = [
+            candidate
+            for candidate in self.session.context.pages
+            if not _same_target(candidate, page)
+            and self._state_for(candidate) is None
+            and not any(_same_target(candidate, popup) for popup in self.popups)
+            and not any(_same_target(candidate, pooled) for pooled in pool_pages)
+            and not tolerated(candidate)
+        ]
+        if unrelated:
+            raise RuntimeError(
+                f"paginate() found {len(unrelated)} page(s) in the browser context that do not belong to this "
+                "session's page pool; close or leave them before paginating (nothing was requested)"
+            )
+
+    # ------------------------------------------------------------------ owned pages
+
+    def _check_unexpected_targets(self, page: Any) -> None:
+        """Fail closed if a target appeared that is not the page about to be used.
+
+        The only target that may exist before the step navigates is the step's own page, so anything else
+        that was observed is refused before any network activity.
+        """
+        observed = [candidate for candidate in (*self.pending, *self.popups) if not _same_target(candidate, page)]
+        self.pending = []
+        self.popups = []
+        if observed:
+            raise RuntimeError(
+                f"paginate() found {len(observed)} page(s) opened in the browser context that do not belong to "
+                "this session's page pool; close them before paginating (nothing was requested)"
+            )
+
+    def _owned_pages(self) -> List[Any]:
+        """The pages this step owns: the step page, its popups, and anything that appeared during the step.
+
+        Pages that existed in the context before the hooks were installed are never closed by the guard —
+        they are not ours to close. A page that appeared during the step and is not in the page pool is
+        treated as a popup of the step and is closed.
+        """
+        pages: List[Any] = []
+
+        def already(candidate):
+            return any(_same_target(candidate, known) for known in pages)
+
+        def note(candidate):
+            if candidate is None or already(candidate):
+                return
+            pages.append(candidate)
+
+        note(self.step_page)
+        for popup in self.popups:
+            note(popup)
+        for state in self.states:
+            note(state.page)
+        try:
+            preexisting = list(self._preexisting)
+            pool = self._pool_pages()
+            tracked = [state.page for state in self.states]
+            for candidate in self.session.context.pages:
+                if any(_same_target(candidate, other) for other in (*tracked, *pool, *preexisting)):
+                    continue
+                note(candidate)
+        except Exception as error:
+            self.record_failure(error)
+        return pages
+
+
+def _cleanup_error(errors: List[BaseException]) -> Optional[BaseException]:
+    if not errors:
+        return None
+    details = "; ".join(repr(item) for item in errors[:5])
+    if len(errors) > 5:
+        details += f"; ... and {len(errors) - 5} more"
+    return RuntimeError(f"the guarded pagination step could not be cleaned up ({len(errors)} failure(s)): {details}")
+
+
+class SyncNavigationGuard(_BaseNavigationGuard):
+    """The guard for one synchronous guarded pagination step."""
+
+    def install_context_hooks(self) -> None:
+        context = self.session.context
+        if context is None:
+            raise RuntimeError("paginate() requires a started browser session")
+
+        def on_page(page):
+            try:
+                if self._new_page(page):
+                    self._attach_cdp(page, popup=True)
+            except Exception as error:  # event listeners must never raise
+                self.record_failure(error)
+
+        def route_handler(route):
+            try:
+                self._handle_route(route)
+            except Exception as error:  # event listeners must never raise
+                self.record_failure(error)
+                try:
+                    route.abort()
+                except Exception:
+                    pass
+
+        self._on_page = on_page
+        self._route_handler = route_handler
+        self._preexisting = list(context.pages)
+        context.on("page", on_page)
+        self._listener_installed = True
+        context.route("**/*", route_handler)
+        self._route_installed = True
+
+    def _attach_cdp(self, page, popup: bool) -> _TargetState:
+        state = self._state_for(page)
+        if state is not None:
+            # An existing attachment is only ever released to owned, never claimed as a popup: the step's
+            # own page can be seen by the context before ``install_on_page`` claims it, and both paths
+            # attaching a session to one target is what this deduplicates
+            if not popup:
+                state.popup = False
+            return state
+        cdp = self.session.context.new_cdp_session(page)
+        state = _TargetState(page, cdp, None, popup)
+        try:
+            cdp.on("Fetch.requestPaused", self._request_paused_handler(state))
+            tree = cdp.send("Page.getFrameTree")
+            state.main_frame_id = tree["frameTree"]["frame"]["id"]
+            cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+        except Exception:
+            try:
+                cdp.detach()
+            except Exception:
+                pass
+            raise
+        self.states.append(state)
+        return state
+
+    def install_on_page(self, page) -> None:
+        """The step's ``page_setup``: attach the guard to the page before navigation.
+
+        Never raises. A failure is recorded and the page is left untracked, so the context route installed
+        by ``install_context_hooks`` refuses its document navigation instead of letting it through.
+        """
+        self.step_page = page
+        try:
+            self._check_unexpected_targets(page)
+            state = self._state_for(page)
+            if state is not None:
+                # The page was observed as a new target before the step claimed it; this is ours
+                state.popup = False
+                return
+            self._preflight_step_page(page)
+            self._attach_cdp(page, popup=False)
+        except GuardStepAborted:
+            raise
+        except Exception as error:
+            self.record_failure(error)
+            raise GuardStepAborted(str(error)) from error
+
+    def _request_paused_handler(self, state: _TargetState):
+        def handler(params):
+            try:
+                self._on_request_paused(state, params)
+            except Exception as error:  # event listeners must never raise
+                self.record_failure(error)
+                request_id = params.get("requestId")
+                if request_id:
+                    try:
+                        state.cdp.send(
+                            "Fetch.failRequest", {"requestId": request_id, "errorReason": GUARD_ERROR_REASON}
+                        )
+                    except Exception:
+                        pass
+
+        return handler
+
+    def _on_request_paused(self, state: _TargetState, params) -> None:
+        request = params.get("request") or {}
+        url = request.get("url") or ""
+        request_id = params["requestId"]
+        decision = self._decision(
+            state,
+            url,
+            params.get("resourceType"),
+            params.get("frameId"),
+            bool(params.get("redirectedRequestId")),
+        )
+        if decision is not None:
+            reason, detail = decision
+            self._record_block(reason, url, bool(params.get("redirectedRequestId")))
+            log.warning(f"Pagination: {detail}")
+            state.cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": GUARD_ERROR_REASON})
+            return
+        headers = request.get("headers") or {}
+        if self.protected_headers and not _same_origin(url, self.origin):
+            state.cdp.send(
+                "Fetch.continueRequest",
+                {"requestId": request_id, "headers": _header_list(_drop_headers(headers, self.protected_headers))},
+            )
+            return
+        state.cdp.send("Fetch.continueRequest", {"requestId": request_id})
+
+    def _handle_route(self, route) -> None:
+        request = route.request
+        url = request.url or ""
+        try:
+            frame = request.frame
+            frame_page = frame.page if frame is not None else None
+        except Exception:
+            frame_page = None
+        if frame_page is not None and (frame_page is self.step_page or self._state_for(frame_page) is not None):
+            # A page the CDP guard owns; it makes every decision for it
+            route.continue_()
+            return
+        decision = self._untracked_decision(url, request.resource_type)
+        if decision is not None:
+            reason, detail = decision
+            self._record_block(reason, url, False)
+            log.warning(f"Pagination: {detail}")
+            route.abort()
+            return
+        stripped = self._untracked_headers(url, request.headers or {})
+        if stripped is not None:
+            route.continue_(headers=stripped)
+        else:
+            route.continue_()
+
+    def cleanup(self) -> None:
+        """Stop intercepting, close every owned page and retire it from the pool.
+
+        Raises ``RuntimeError`` if any part of the cleanup failed; callers must treat that as the step failing.
+        """
+        errors: List[BaseException] = []
+        for state in list(self.states):
+            closed = _page_closed(state.page)
+            try:
+                state.cdp.send("Fetch.disable")
+            except Exception as error:
+                if not closed:
+                    errors.append(error)
+        for state in list(self.states):
+            closed = _page_closed(state.page)
+            try:
+                state.cdp.detach()
+            except Exception as error:
+                if not closed:
+                    errors.append(error)
+        if self._listener_installed:
+            try:
+                self.session.context.remove_listener("page", self._on_page)
+            except Exception as error:
+                errors.append(error)
+        if self._route_installed:
+            try:
+                self.session.context.unroute("**/*", self._route_handler)
+            except Exception as error:
+                errors.append(error)
+        pages = self._owned_pages()
+        for page in pages:
+            if _page_closed(page):
+                # The fetch machinery already retired this page; closing it again is a success
+                continue
+            try:
+                page.close()
+            except Exception as error:
+                if not _page_closed(page):
+                    errors.append(error)
+        for page in pages:
+            try:
+                self.session.page_pool.remove_page_object(page)
+            except Exception as error:
+                errors.append(error)
+        self.states = []
+        self.popups = []
+        self.step_page = None
+        error = _cleanup_error(errors)
+        if error is not None:
+            raise error
+
+
+class AsyncNavigationGuard(_BaseNavigationGuard):
+    """The guard for one asynchronous guarded pagination step."""
+
+    async def install_context_hooks(self) -> None:
+        context = self.session.context
+        if context is None:
+            raise RuntimeError("paginate() requires a started browser session")
+
+        async def on_page(page):
+            try:
+                if self._new_page(page):
+                    await self._attach_cdp(page, popup=True)
+            except Exception as error:  # event listeners must never raise
+                self.record_failure(error)
+
+        async def route_handler(route):
+            try:
+                await self._handle_route(route)
+            except Exception as error:  # event listeners must never raise
+                self.record_failure(error)
+                try:
+                    await route.abort()
+                except Exception:
+                    pass
+
+        self._on_page = on_page
+        self._route_handler = route_handler
+        self._preexisting = list(context.pages)
+        context.on("page", on_page)
+        self._listener_installed = True
+        await context.route("**/*", route_handler)
+        self._route_installed = True
+
+    async def _attach_cdp(self, page, popup: bool) -> _TargetState:
+        state = self._state_for(page)
+        if state is not None:
+            # An existing attachment is only ever released to owned, never claimed as a popup: the step's
+            # own page can be seen by the context before ``install_on_page`` claims it, and both paths
+            # attaching a session to one target is what this deduplicates
+            if not popup:
+                state.popup = False
+            return state
+        cdp = await self.session.context.new_cdp_session(page)
+        state = _TargetState(page, cdp, None, popup)
+        try:
+            cdp.on("Fetch.requestPaused", self._request_paused_handler(state))
+            tree = await cdp.send("Page.getFrameTree")
+            state.main_frame_id = tree["frameTree"]["frame"]["id"]
+            await cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+        except Exception:
+            try:
+                await cdp.detach()
+            except Exception:
+                pass
+            raise
+        self.states.append(state)
+        return state
+
+    async def install_on_page(self, page) -> None:
+        """The step's ``page_setup``: attach the guard to the page before navigation.
+
+        Never raises. A failure is recorded and the page is left untracked, so the context route installed
+        by ``install_context_hooks`` refuses its document navigation instead of letting it through.
+        """
+        self.step_page = page
+        try:
+            self._check_unexpected_targets(page)
+            state = self._state_for(page)
+            if state is not None:
+                # The page was observed as a new target before the step claimed it; this is ours
+                state.popup = False
+                return
+            self._preflight_step_page(page)
+            await self._attach_cdp(page, popup=False)
+        except GuardStepAborted:
+            raise
+        except Exception as error:
+            self.record_failure(error)
+            raise GuardStepAborted(str(error)) from error
+
+    def _request_paused_handler(self, state: _TargetState):
+        async def handler(params):
+            try:
+                await self._on_request_paused(state, params)
+            except Exception as error:  # event listeners must never raise
+                self.record_failure(error)
+                request_id = params.get("requestId")
+                if request_id:
+                    try:
+                        await state.cdp.send(
+                            "Fetch.failRequest", {"requestId": request_id, "errorReason": GUARD_ERROR_REASON}
+                        )
+                    except Exception:
+                        pass
+
+        return handler
+
+    async def _on_request_paused(self, state: _TargetState, params) -> None:
+        request = params.get("request") or {}
+        url = request.get("url") or ""
+        request_id = params["requestId"]
+        redirected = bool(params.get("redirectedRequestId"))
+        decision = self._decision(
+            state,
+            url,
+            params.get("resourceType"),
+            params.get("frameId"),
+            redirected,
+        )
+        if decision is not None:
+            reason, detail = decision
+            self._record_block(reason, url, redirected)
+            log.warning(f"Pagination: {detail}")
+            await state.cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": GUARD_ERROR_REASON})
+            return
+        headers = request.get("headers") or {}
+        if self.protected_headers and not _same_origin(url, self.origin):
+            await state.cdp.send(
+                "Fetch.continueRequest",
+                {"requestId": request_id, "headers": _header_list(_drop_headers(headers, self.protected_headers))},
+            )
+            return
+        await state.cdp.send("Fetch.continueRequest", {"requestId": request_id})
+
+    async def _handle_route(self, route) -> None:
+        request = route.request
+        url = request.url or ""
+        try:
+            frame = request.frame
+            frame_page = frame.page if frame is not None else None
+        except Exception:
+            frame_page = None
+        if frame_page is not None and (frame_page is self.step_page or self._state_for(frame_page) is not None):
+            # A page the CDP guard owns; it makes every decision for it
+            await route.continue_()
+            return
+        decision = self._untracked_decision(url, request.resource_type)
+        if decision is not None:
+            reason, detail = decision
+            self._record_block(reason, url, False)
+            log.warning(f"Pagination: {detail}")
+            await route.abort()
+            return
+        stripped = self._untracked_headers(url, request.headers or {})
+        if stripped is not None:
+            await route.continue_(headers=stripped)
+        else:
+            await route.continue_()
+
+    async def cleanup(self) -> None:
+        """Stop intercepting, close every owned page and retire it from the pool.
+
+        Raises ``RuntimeError`` if any part of the cleanup failed; callers must treat that as the step failing.
+        """
+        errors: List[BaseException] = []
+        for state in list(self.states):
+            closed = _page_closed(state.page)
+            try:
+                await state.cdp.send("Fetch.disable")
+            except Exception as error:
+                if not closed:
+                    errors.append(error)
+        for state in list(self.states):
+            closed = _page_closed(state.page)
+            try:
+                await state.cdp.detach()
+            except Exception as error:
+                if not closed:
+                    errors.append(error)
+        if self._listener_installed:
+            try:
+                self.session.context.remove_listener("page", self._on_page)
+            except Exception as error:
+                errors.append(error)
+        if self._route_installed:
+            try:
+                await self.session.context.unroute("**/*", self._route_handler)
+            except Exception as error:
+                errors.append(error)
+        pages = self._owned_pages()
+        for page in pages:
+            if _page_closed(page):
+                # The fetch machinery already retired this page; closing it again is a success
+                continue
+            try:
+                await page.close()
+            except Exception as error:
+                if not _page_closed(page):
+                    errors.append(error)
+        for page in pages:
+            try:
+                self.session.page_pool.remove_page_object(page)
+            except Exception as error:
+                errors.append(error)
+        self.states = []
+        self.popups = []
+        self.step_page = None
+        error = _cleanup_error(errors)
+        if error is not None:
+            raise error
+
+
+PAGINATION_FAILED_MESSAGE = (
+    "Browser session is unusable after a guarded pagination step failed to clean up; close it and use a new session"
+)
+
+
+def mark_session_pagination_failed(session: Any, error: BaseException) -> None:
+    """Mark ``session`` unusable after a cleanup failure, so it is never reused with uncertain state."""
+    session._pagination_failed = True
+    log.error(f"Pagination: the session is marked unusable after a cleanup failure: {error!r}")
