@@ -492,6 +492,11 @@ jobs:
           cd "$COMPAT_DIR"
           "$QUALITY_ENV/bin/vermin" -t=3.10- --violations --eval-annotations --no-tips scrapling/
 
+      # Target the lane's own Python 3.11 interpreter. AnyIO 4.17.0 requires
+      # Python >=3.11 and uses annotations mypy can only resolve at a 3.11+
+      # target, so checking the resolved dependency set at the project's
+      # Python 3.10 floor reports false positives. The stable Code Quality
+      # workflow keeps the project's Python 3.10 target.
       - name: Run Mypy against candidate dependencies
         id: quality-mypy
         if: ${{ !cancelled() && steps.install-quality.outcome == 'success' }}
@@ -499,7 +504,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$COMPAT_DIR"
-          "$QUALITY_ENV/bin/mypy" scrapling/
+          "$QUALITY_ENV/bin/mypy" --python-version 3.11 scrapling/
 
       # Finalization always runs, including after candidate failures. Missing
       # artifacts are reported explicitly rather than treated as success.
