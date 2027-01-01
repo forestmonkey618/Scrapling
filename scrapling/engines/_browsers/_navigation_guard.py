@@ -759,28 +759,67 @@ class SyncNavigationGuard(_BaseNavigationGuard):
             except Exception as error:
                 if not closed:
                     errors.append(error)
-        if self._listener_installed:
-            try:
-                self.session.context.remove_listener("page", self._on_page)
-            except Exception as error:
-                errors.append(error)
         # Close the owned pages (the step's popups included) while the request guards are still
         # armed: a popup whose document navigation is pending is intercepted and refused, or
         # cancelled by the close itself. Disarming first would let a not-yet-issued navigation
-        # reach the network unguarded.
-        pages = self._owned_pages()
-        for page in pages:
-            if _page_closed(page):
-                # The fetch machinery already retired this page; closing it again is a success
-                continue
-            try:
-                page.close()
-            except Exception as error:
-                if not _page_closed(page):
+        # reach the network unguarded. The "page" listener stays installed for the whole loop:
+        # events are delivered when a play call pumps the browser's event loop, so a popup created
+        # early in the step may only be reported by the close calls below — collect and close in
+        # bounded rounds until nothing new turns up.
+        for _ in range(4):
+            pages = self._owned_pages()
+            closing = [page for page in pages if not _page_closed(page)]
+            if not closing:
+                break
+            for page in closing:
+                try:
+                    page.close()
+                except Exception as error:
+                    if not _page_closed(page):
+                        errors.append(error)
+            for page in pages:
+                try:
+                    self.session.page_pool.remove_page_object(page)
+                except Exception as error:
                     errors.append(error)
-        for page in pages:
+        # Events for popups created early in the step may still be queued; pump the browser's
+        # event loop on any surviving page so they are delivered, then close what they track.
+        for _ in range(3):
+            pump_page = next(
+                (candidate for candidate in self.session.context.pages if not _page_closed(candidate)), None
+            )
+            if pump_page is None:
+                break
             try:
-                self.session.page_pool.remove_page_object(page)
+                pump_page.wait_for_timeout(150)
+            except Exception:
+                break
+            pages = self._owned_pages()
+            closing = [page for page in pages if not _page_closed(page)]
+            if not closing:
+                break
+            for page in closing:
+                try:
+                    page.close()
+                except Exception as error:
+                    if not _page_closed(page):
+                        errors.append(error)
+            for page in pages:
+                try:
+                    self.session.page_pool.remove_page_object(page)
+                except Exception as error:
+                    errors.append(error)
+        leftover = [page for page in self._owned_pages() if not _page_closed(page)]
+        if leftover:
+            errors.append(
+                RuntimeError(
+                    f"paginate() could not close {len(leftover)} popup(s) this step opened; "
+                    "the browser context is not clean"
+                )
+            )
+        if self._listener_installed:
+            try:
+                self.session.context.remove_listener("page", self._on_page)
             except Exception as error:
                 errors.append(error)
         if self._browser_fetch_installed:
@@ -974,26 +1013,64 @@ class AsyncNavigationGuard(_BaseNavigationGuard):
             except Exception as error:
                 if not closed:
                     errors.append(error)
+        # See the synchronous cleanup: owned pages are closed while the request guards and the
+        # "page" listener are still armed, in bounded rounds, because events are delivered when a
+        # play call pumps the browser's event loop and a popup may only be reported by the close
+        # calls themselves. The guards are disarmed only after no page can still navigate.
+        for _ in range(4):
+            pages = self._owned_pages()
+            closing = [page for page in pages if not _page_closed(page)]
+            if not closing:
+                break
+            for page in closing:
+                try:
+                    await page.close()
+                except Exception as error:
+                    if not _page_closed(page):
+                        errors.append(error)
+            for page in pages:
+                try:
+                    self.session.page_pool.remove_page_object(page)
+                except Exception as error:
+                    errors.append(error)
+        # See the synchronous cleanup: pump the browser's event loop briefly so events queued
+        # for early popups are delivered, then close what they track.
+        for _ in range(3):
+            pump_page = next(
+                (candidate for candidate in self.session.context.pages if not _page_closed(candidate)), None
+            )
+            if pump_page is None:
+                break
+            try:
+                await pump_page.wait_for_timeout(150)
+            except Exception:
+                break
+            pages = self._owned_pages()
+            closing = [page for page in pages if not _page_closed(page)]
+            if not closing:
+                break
+            for page in closing:
+                try:
+                    await page.close()
+                except Exception as error:
+                    if not _page_closed(page):
+                        errors.append(error)
+            for page in pages:
+                try:
+                    self.session.page_pool.remove_page_object(page)
+                except Exception as error:
+                    errors.append(error)
+        leftover = [page for page in self._owned_pages() if not _page_closed(page)]
+        if leftover:
+            errors.append(
+                RuntimeError(
+                    f"paginate() could not close {len(leftover)} popup(s) this step opened; "
+                    "the browser context is not clean"
+                )
+            )
         if self._listener_installed:
             try:
                 self.session.context.remove_listener("page", self._on_page)
-            except Exception as error:
-                errors.append(error)
-        # See the synchronous cleanup: owned pages are closed while the request guards are
-        # still armed, and the guards are disarmed only after no page can still navigate.
-        pages = self._owned_pages()
-        for page in pages:
-            if _page_closed(page):
-                # The fetch machinery already retired this page; closing it again is a success
-                continue
-            try:
-                await page.close()
-            except Exception as error:
-                if not _page_closed(page):
-                    errors.append(error)
-        for page in pages:
-            try:
-                self.session.page_pool.remove_page_object(page)
             except Exception as error:
                 errors.append(error)
         if self._browser_fetch_installed:
