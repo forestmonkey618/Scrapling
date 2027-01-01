@@ -112,12 +112,6 @@ class _PaginationGate:
         with self._lock:
             self._active -= 1
 
-    def check_not_exclusive(self, operation: str) -> None:
-        if self._exclusive:
-            raise RuntimeError(
-                f"Cannot {operation} while a guarded pagination step is running; wait for the step to finish"
-            )
-
 
 def _add_exception_note(exc: BaseException, note: str) -> None:
     """Attach ``note`` to ``exc``, as ``exc.add_note(note)`` does on Python 3.11+.
@@ -169,8 +163,11 @@ class SyncSession:
         """
         if not self._is_alive or self.context is None:
             raise RuntimeError("Session state requires a started browser session without proxy rotation")
-        self._pagination_gate.check_not_exclusive("save the state")
-        self.context.storage_state(path=Path(path), indexed_db=True)
+        self._pagination_gate.enter_ordinary()
+        try:
+            self.context.storage_state(path=Path(path), indexed_db=True)
+        finally:
+            self._pagination_gate.exit_ordinary()
 
     def load_state(self, path: str | Path) -> None:
         """Replace cookies, local storage and IndexedDB from a Playwright-compatible JSON file.
@@ -179,55 +176,64 @@ class SyncSession:
         """
         if not self._is_alive or self.context is None:
             raise RuntimeError("Session state requires a started browser session without proxy rotation")
-        self._pagination_gate.check_not_exclusive("load the state")
-        self.context.set_storage_state(path)
+        self._pagination_gate.enter_ordinary()
+        try:
+            self.context.set_storage_state(path)
+        finally:
+            self._pagination_gate.exit_ordinary()
 
     def close_pages(self) -> None:
         """Close every open tab in the session's pool. The next request opens a fresh tab."""
-        self._pagination_gate.check_not_exclusive("close pages")
-        for page_info in self.page_pool.clear():
-            with suppress(Exception):
-                page_info.page.close()
+        self._pagination_gate.enter_ordinary()
+        try:
+            for page_info in self.page_pool.clear():
+                with suppress(Exception):
+                    page_info.page.close()
+        finally:
+            self._pagination_gate.exit_ordinary()
 
     def close(self):  # pragma: no cover
         """Close all resources"""
-        self._pagination_gate.check_not_exclusive("close the session")
-        self.network._detach()
-        if not self._is_alive:
-            return
+        self._pagination_gate.enter_ordinary()
+        try:
+            self.network._detach()
+            if not self._is_alive:
+                return
 
-        self.close_pages()
+            self.close_pages()
 
-        errors: list[Exception] = []
-        if self.context is not None:
-            try:
-                self.context.close()
-            except Exception as exc:  # noqa: BLE001 - keep releasing remaining resources
-                errors.append(exc)
-            self.context = None
+            errors: list[Exception] = []
+            if self.context is not None:
+                try:
+                    self.context.close()
+                except Exception as exc:  # noqa: BLE001 - keep releasing remaining resources
+                    errors.append(exc)
+                self.context = None
 
-        if self.browser is not None:
-            try:
-                self.browser.close()
-            except Exception as exc:  # noqa: BLE001 - keep releasing remaining resources
-                errors.append(exc)
-            self.browser = None
+            if self.browser is not None:
+                try:
+                    self.browser.close()
+                except Exception as exc:  # noqa: BLE001 - keep releasing remaining resources
+                    errors.append(exc)
+                self.browser = None
 
-        if self.playwright is not None:
-            try:
-                self.playwright.stop()
-            except Exception as exc:  # noqa: BLE001 - keep releasing remaining resources
-                errors.append(exc)
-            self.playwright = None
+            if self.playwright is not None:
+                try:
+                    self.playwright.stop()
+                except Exception as exc:  # noqa: BLE001 - keep releasing remaining resources
+                    errors.append(exc)
+                self.playwright = None
 
-        self._is_alive = False
+            self._is_alive = False
 
-        if errors:
-            primary = errors[0]
-            for secondary in errors[1:]:
-                log.warning("Secondary cleanup failure during session close: %r", secondary)
-                _add_exception_note(primary, f"Secondary cleanup failure: {type(secondary).__name__}: {secondary}")
-            raise primary
+            if errors:
+                primary = errors[0]
+                for secondary in errors[1:]:
+                    log.warning("Secondary cleanup failure during session close: %r", secondary)
+                    _add_exception_note(primary, f"Secondary cleanup failure: {type(secondary).__name__}: {secondary}")
+                raise primary
+        finally:
+            self._pagination_gate.exit_ordinary()
 
     def __enter__(self):
         self.start()
@@ -399,8 +405,11 @@ class AsyncSession:
         """
         if not self._is_alive or self.context is None:
             raise RuntimeError("Session state requires a started browser session without proxy rotation")
-        self._pagination_gate.check_not_exclusive("save the state")
-        await self.context.storage_state(path=Path(path), indexed_db=True)
+        self._pagination_gate.enter_ordinary()
+        try:
+            await self.context.storage_state(path=Path(path), indexed_db=True)
+        finally:
+            self._pagination_gate.exit_ordinary()
 
     async def load_state(self, path: str | Path) -> None:
         """Replace cookies, local storage and IndexedDB from a Playwright-compatible JSON file.
@@ -409,72 +418,81 @@ class AsyncSession:
         """
         if not self._is_alive or self.context is None:
             raise RuntimeError("Session state requires a started browser session without proxy rotation")
-        self._pagination_gate.check_not_exclusive("load the state")
-        await self.context.set_storage_state(path)
+        self._pagination_gate.enter_ordinary()
+        try:
+            await self.context.set_storage_state(path)
+        finally:
+            self._pagination_gate.exit_ordinary()
 
     async def close_pages(self) -> None:
         """Close every open tab in the session's pool. The next request opens a fresh tab."""
-        self._pagination_gate.check_not_exclusive("close pages")
-        for page_info in self.page_pool.clear():
-            try:
-                await cast(AsyncPage, page_info.page).close()
-            except CancelledError:
-                raise
-            except Exception:
-                pass
+        self._pagination_gate.enter_ordinary()
+        try:
+            for page_info in self.page_pool.clear():
+                try:
+                    await cast(AsyncPage, page_info.page).close()
+                except CancelledError:
+                    raise
+                except Exception:
+                    pass
+        finally:
+            self._pagination_gate.exit_ordinary()
 
     async def close(self):
         """Close all resources"""
-        self._pagination_gate.check_not_exclusive("close the session")
-        self.network._detach()
-        if not self._is_alive:  # pragma: no cover
-            return
-
-        cancelled = False
+        self._pagination_gate.enter_ordinary()
         try:
-            await self.close_pages()
-        except CancelledError:
-            cancelled = True
+            self.network._detach()
+            if not self._is_alive:  # pragma: no cover
+                return
 
-        errors: list[Exception] = []
-
-        if self.context is not None:
+            cancelled = False
             try:
-                await self.context.close()
+                await self.close_pages()
             except CancelledError:
                 cancelled = True
-            except Exception as exc:  # noqa: BLE001 - keep releasing remaining resources
-                errors.append(exc)
-            self.context = None
 
-        if self.browser is not None:
-            try:
-                await self.browser.close()
-            except CancelledError:
-                cancelled = True
-            except Exception as exc:  # noqa: BLE001 - keep releasing remaining resources
-                errors.append(exc)
-            self.browser = None
+            errors: list[Exception] = []
 
-        if self.playwright is not None:
-            try:
-                await self.playwright.stop()
-            except CancelledError:
-                cancelled = True
-            except Exception as exc:  # noqa: BLE001 - keep releasing remaining resources
-                errors.append(exc)
-            self.playwright = None
+            if self.context is not None:
+                try:
+                    await self.context.close()
+                except CancelledError:
+                    cancelled = True
+                except Exception as exc:  # noqa: BLE001 - keep releasing remaining resources
+                    errors.append(exc)
+                self.context = None
 
-        self._is_alive = False
+            if self.browser is not None:
+                try:
+                    await self.browser.close()
+                except CancelledError:
+                    cancelled = True
+                except Exception as exc:  # noqa: BLE001 - keep releasing remaining resources
+                    errors.append(exc)
+                self.browser = None
 
-        if cancelled:
-            raise CancelledError()
-        if errors:
-            primary = errors[0]
-            for secondary in errors[1:]:
-                log.warning("Secondary cleanup failure during session close: %r", secondary)
-                _add_exception_note(primary, f"Secondary cleanup failure: {type(secondary).__name__}: {secondary}")
-            raise primary
+            if self.playwright is not None:
+                try:
+                    await self.playwright.stop()
+                except CancelledError:
+                    cancelled = True
+                except Exception as exc:  # noqa: BLE001 - keep releasing remaining resources
+                    errors.append(exc)
+                self.playwright = None
+
+            self._is_alive = False
+
+            if cancelled:
+                raise CancelledError()
+            if errors:
+                primary = errors[0]
+                for secondary in errors[1:]:
+                    log.warning("Secondary cleanup failure during session close: %r", secondary)
+                    _add_exception_note(primary, f"Secondary cleanup failure: {type(secondary).__name__}: {secondary}")
+                raise primary
+        finally:
+            self._pagination_gate.exit_ordinary()
 
     async def __aenter__(self):
         await self.start()
