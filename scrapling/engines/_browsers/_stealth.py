@@ -366,8 +366,9 @@ class StealthySession(SyncSession, StealthySessionMixin):
                 except Exception:
                     if guard.failure is not None:
                         raise RuntimeError(f"the guarded pagination step failed: {guard.failure}") from guard.failure
-                    if guard.last_block() is not None:
-                        reason, target, _ = guard.last_block()
+                    last_block = guard.last_block()
+                    if last_block is not None:
+                        reason, target, _ = last_block
                         raise _BlockedNavigation(
                             reason, f"navigation to {target} blocked before transmission"
                         ) from None
@@ -400,12 +401,15 @@ class StealthySession(SyncSession, StealthySessionMixin):
             next_options=merged,
         )
 
-    def _fetch_impl(self, url: str, **kwargs: Unpack[StealthFetchParams]) -> Response:
-        """The request itself. ``fetch()`` adds the session's exclusivity gate; paginated steps call this directly."""
+    def _fetch_impl(self, url: str, retries: Optional[int] = None, **kwargs: Unpack[StealthFetchParams]) -> Response:
+        """The request itself. ``fetch()`` adds the session's exclusivity gate; paginated steps call this directly.
+
+        ``retries`` is an internal per-call override used by guarded pagination steps to pin a single attempt;
+        ordinary fetches leave it unset and use the session's configured number of attempts.
+        """
         static_proxy = kwargs.pop("proxy", None)
         # paginate() pins the step to a single attempt; ordinary fetches use the session's retries
-        attempts_override = kwargs.pop("retries", None)
-        attempts = int(attempts_override) if attempts_override is not None else self._config.retries
+        attempts = int(retries) if retries is not None else self._config.retries
 
         params = _validate(kwargs, self, StealthConfig)
         if not self._is_alive:  # pragma: no cover
@@ -837,8 +841,9 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
                 except Exception:
                     if guard.failure is not None:
                         raise RuntimeError(f"the guarded pagination step failed: {guard.failure}") from guard.failure
-                    if guard.last_block() is not None:
-                        reason, target, _ = guard.last_block()
+                    last_block = guard.last_block()
+                    if last_block is not None:
+                        reason, target, _ = last_block
                         raise _BlockedNavigation(
                             reason, f"navigation to {target} blocked before transmission"
                         ) from None
@@ -892,13 +897,17 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
             next_options=merged,
         )
 
-    async def _fetch_impl(self, url: str, **kwargs: Unpack[StealthFetchParams]) -> Response:
-        """The request itself. ``fetch()`` adds the session's exclusivity gate; paginated steps call this directly."""
-        """The request itself. ``fetch()`` adds the session's exclusivity gate; paginated steps call this directly."""
+    async def _fetch_impl(
+        self, url: str, retries: Optional[int] = None, **kwargs: Unpack[StealthFetchParams]
+    ) -> Response:
+        """The request itself. ``fetch()`` adds the session's exclusivity gate; paginated steps call this directly.
+
+        ``retries`` is an internal per-call override used by guarded pagination steps to pin a single attempt;
+        ordinary fetches leave it unset and use the session's configured number of attempts.
+        """
         static_proxy = kwargs.pop("proxy", None)
         # paginate() pins the step to a single attempt; ordinary fetches use the session's retries
-        attempts_override = kwargs.pop("retries", None)
-        attempts = int(attempts_override) if attempts_override is not None else self._config.retries
+        attempts = int(retries) if retries is not None else self._config.retries
 
         params = _validate(kwargs, self, StealthConfig)
 

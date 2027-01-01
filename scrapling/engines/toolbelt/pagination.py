@@ -56,8 +56,8 @@ class _BlockedNavigation(Exception):
 
     def __init__(self, reason: StopReason, detail: str) -> None:
         super().__init__(detail)
-        self.reason = reason
-        self.detail = detail
+        self.reason: StopReason = reason
+        self.detail: str = detail
 
 
 # URL parsers disagree about ASCII whitespace, control characters and backslashes: one drops them, another

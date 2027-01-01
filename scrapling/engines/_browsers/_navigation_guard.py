@@ -46,6 +46,7 @@ from urllib.parse import urlsplit
 
 from scrapling.core.utils import log
 from scrapling.core._types import Mapping
+from scrapling.engines.toolbelt.pagination import StopReason
 
 GUARD_ERROR_REASON = "BlockedByClient"
 
@@ -262,7 +263,7 @@ def _same_origin(url: str, origin: Tuple[str, str, int]) -> bool:
     return request_origin is not None and request_origin == origin
 
 
-def _block_reason(url: str, origin: Tuple[str, str, int]) -> str:
+def _block_reason(url: str, origin: Tuple[str, str, int]) -> StopReason:
     return "redirect" if _same_origin(url, origin) else "cross_origin"
 
 
@@ -275,15 +276,16 @@ class _BaseNavigationGuard:
 
     def __init__(self, session: Any, step_url: str, protected_headers: Tuple[str, ...] = ()) -> None:
         self.session = session
-        self.origin = origin_of(step_url)
-        if self.origin is None:
+        origin = origin_of(step_url)
+        if origin is None:
             raise ValueError(f"paginate() cannot guard the origin of {step_url!r}")
+        self.origin: Tuple[str, str, int] = origin
         self.protected_headers = frozenset(name.lower() for name in protected_headers)
         self.step_page: Any = None
         self.states: List[_TargetState] = []
         self.popups: List[Any] = []
         self.pending: List[Any] = []
-        self.blocked: List[Tuple[str, str, bool]] = []
+        self.blocked: List[Tuple[StopReason, str, bool]] = []
         self.failure: Optional[BaseException] = None
         self._on_page: Any = None
         self._route_handler: Any = None
@@ -305,7 +307,7 @@ class _BaseNavigationGuard:
     def _pool_pages(self) -> List[Any]:
         return [page_info.page for page_info in list(self.session.page_pool.pages)]
 
-    def _record_block(self, reason: str, url: str, redirected: bool) -> None:
+    def _record_block(self, reason: StopReason, url: str, redirected: bool) -> None:
         self.blocked.append((reason, url, redirected))
         log.warning(f"Pagination: blocked {url} before it was transmitted ({reason})")
 
@@ -314,7 +316,7 @@ class _BaseNavigationGuard:
             self.failure = error
         log.error(f"Pagination: guard failure: {error!r}")
 
-    def last_block(self) -> Optional[Tuple[str, str, bool]]:
+    def last_block(self) -> Optional[Tuple[StopReason, str, bool]]:
         return self.blocked[-1] if self.blocked else None
 
     def log_secondary_blocks(self) -> None:
@@ -331,7 +333,7 @@ class _BaseNavigationGuard:
         resource_type: Optional[str],
         frame_id: Optional[str],
         redirected: bool,
-    ) -> Optional[Tuple[str, str]]:
+    ) -> Optional[Tuple[StopReason, str]]:
         """Decide the fate of a request seen at the request stage.
 
         Returns ``None`` to continue it, or ``(reason, detail)`` to block it before transmission.
@@ -359,7 +361,7 @@ class _BaseNavigationGuard:
 
     # ------------------------------------------------------------------ untracked targets
 
-    def _untracked_decision(self, url: str, resource_type: Optional[str]):
+    def _untracked_decision(self, url: str, resource_type: Optional[str]) -> Optional[Tuple[StopReason, str]]:
         """Decide the fate of a request from a target the frame tree does not cover; its documents are refused."""
         if (resource_type or "").lower() == "document":
             reason = _block_reason(url, self.origin)
@@ -393,7 +395,7 @@ class _BaseNavigationGuard:
 
         return handler
 
-    def _document_role(self, frame_id: Optional[str]):
+    def _document_role(self, frame_id: Optional[str]) -> Tuple[Optional[str], Optional["_TargetState"]]:
         """Attribute a paused document to a tracked page: ``("main" | "sub", state)``, or ``(None, None)``."""
         if frame_id is not None:
             for state in self.states:
@@ -404,9 +406,11 @@ class _BaseNavigationGuard:
                     return "sub", state
         return None, None
 
-    def _browser_fetch_decision(self, url: str, frame_id: Optional[str], redirected: bool):
+    def _browser_fetch_decision(
+        self, url: str, frame_id: Optional[str], redirected: bool
+    ) -> Optional[Tuple[StopReason, str]]:
         role, state = self._document_role(frame_id)
-        if role == "main":
+        if role == "main" and state is not None:
             return self._decision(state, url, "Document", frame_id, redirected)
         if role == "sub":
             # A subframe navigation is none of the pagination's business
@@ -423,7 +427,7 @@ class _BaseNavigationGuard:
 
     def _browser_pause_outcome(
         self, params
-    ) -> Tuple[Optional[str], str, bool, Optional[Tuple[str, str]], Optional[Dict[str, str]]]:
+    ) -> Tuple[Optional[str], str, bool, Optional[Tuple[StopReason, str]], Optional[Dict[str, str]]]:
         """Decide the fate of one request paused at the browser's network service."""
         request = params.get("request") or {}
         request_id = params.get("requestId")
@@ -758,9 +762,9 @@ class SyncNavigationGuard(_BaseNavigationGuard):
         self.states = []
         self.popups = []
         self.step_page = None
-        error = _cleanup_error(errors)
-        if error is not None:
-            raise error
+        cleanup_error = _cleanup_error(errors)
+        if cleanup_error is not None:
+            raise cleanup_error
 
 
 class AsyncNavigationGuard(_BaseNavigationGuard):
@@ -971,9 +975,9 @@ class AsyncNavigationGuard(_BaseNavigationGuard):
         self.states = []
         self.popups = []
         self.step_page = None
-        error = _cleanup_error(errors)
-        if error is not None:
-            raise error
+        cleanup_error = _cleanup_error(errors)
+        if cleanup_error is not None:
+            raise cleanup_error
 
 
 PAGINATION_FAILED_MESSAGE = (

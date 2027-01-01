@@ -59,7 +59,8 @@ class _PaginationGate:
 
     def __init__(self, asynchronous: bool = False) -> None:
         self.asynchronous = asynchronous
-        self._lock = None if asynchronous else RLock()
+        # Always a real lock so the synchronous path stays fully typed; the asynchronous gate never uses it
+        self._lock = RLock()
         self._exclusive = False
         self._active = 0
 
@@ -75,7 +76,7 @@ class _PaginationGate:
                 )
             self._exclusive = True
             return
-        with self._lock:  # type: ignore[arg-type]
+        with self._lock:
             if self._exclusive or self._active:
                 raise RuntimeError(
                     "Browser session is busy with another operation; wait for it to finish before starting a guarded pagination step"
@@ -86,7 +87,7 @@ class _PaginationGate:
         if self.asynchronous:
             self._exclusive = False
             return
-        with self._lock:  # type: ignore[arg-type]
+        with self._lock:
             self._exclusive = False
 
     def enter_ordinary(self) -> None:
@@ -97,7 +98,7 @@ class _PaginationGate:
                 )
             self._active += 1
             return
-        with self._lock:  # type: ignore[arg-type]
+        with self._lock:
             if self._exclusive:
                 raise RuntimeError(
                     "Browser session is busy with a guarded pagination step; wait for it to finish before this operation"
@@ -108,7 +109,7 @@ class _PaginationGate:
         if self.asynchronous:
             self._active -= 1
             return
-        with self._lock:  # type: ignore[arg-type]
+        with self._lock:
             self._active -= 1
 
     def check_not_exclusive(self, operation: str) -> None:
