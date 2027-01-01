@@ -23,7 +23,11 @@ import pytest
 from scrapling.fetchers import AsyncStealthySession, StealthySession
 from scrapling.engines._browsers._page import PageInfo
 from scrapling.engines._browsers._stealth import PAGINATION_FAILED_MESSAGE
-from scrapling.engines._browsers._navigation_guard import mark_session_pagination_failed
+from scrapling.engines._browsers._navigation_guard import (
+    AsyncNavigationGuard,
+    SyncNavigationGuard,
+    mark_session_pagination_failed,
+)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -587,6 +591,148 @@ class TestAsyncPaginationGate:
             mark_session_pagination_failed(session, RuntimeError("forced for the test"))
             with pytest.raises(RuntimeError, match=PAGINATION_FAILED_MESSAGE):
                 await session.fetch(a.url + "/after")
+            await session.close()
+            assert session._is_alive is False
+        finally:
+            if session._is_alive:
+                await session.close()
+
+
+@pytest.mark.browser
+class TestSyncFailedSessionReuse:
+    """A session that failed a guard cleanup is unusable, even for paginators that were created before the failure."""
+
+    def test_paginator_created_before_failure_cannot_advance(self, clean_origins):
+        a, _ = clean_origins
+        for path, (status, body, _) in _listing(2).items():
+            a.serve(path, body, status)
+        with StealthySession(**_session_kwargs()) as session:
+            created_before = session.paginate(a.url + "/list?page=1", page_limit=2, page_delay=0)
+            created_first = session.paginate(a.url + "/list?page=1", page_limit=2, page_delay=0)
+            with patch.object(SyncNavigationGuard, "cleanup", side_effect=RuntimeError("cleanup is broken")):
+                with pytest.raises(RuntimeError, match="cleanup is broken"):
+                    next(created_first)
+            assert session._pagination_failed is True
+            a.reset()
+            with pytest.raises(RuntimeError, match=PAGINATION_FAILED_MESSAGE):
+                next(created_before)
+            assert a.paths() == []
+            assert created_before.stop_reason == "error"
+            gate = session._pagination_gate
+            assert gate.exclusive is False and gate._active == 0
+            with pytest.raises(RuntimeError, match=PAGINATION_FAILED_MESSAGE):
+                session.fetch(a.url + "/after")
+            assert a.paths() == []
+        assert session._is_alive is False
+
+    def test_partially_consumed_paginator_cannot_resume(self, clean_origins):
+        a, _ = clean_origins
+        for path, (status, body, _) in _listing(3).items():
+            a.serve(path, body, status)
+        with StealthySession(**_session_kwargs()) as session:
+            created_before = session.paginate(a.url + "/list?page=1", page_limit=3, page_delay=0)
+            assert next(created_before).status == 200
+            created_first = session.paginate(a.url + "/list?page=1", page_limit=3, page_delay=0)
+            with patch.object(SyncNavigationGuard, "cleanup", side_effect=RuntimeError("cleanup is broken")):
+                with pytest.raises(RuntimeError, match="cleanup is broken"):
+                    next(created_first)
+            assert session._pagination_failed is True
+            with pytest.raises(RuntimeError, match=PAGINATION_FAILED_MESSAGE):
+                next(created_before)
+            # The resume attempt requested nothing further: the first page is all the origin ever served
+            assert a.paths() == ["/list?page=1"] * 2
+            assert created_before.stop_reason == "error"
+            gate = session._pagination_gate
+            assert gate.exclusive is False and gate._active == 0
+
+    def test_new_paginators_ordinary_fetches_and_shutdown_after_failure(self, clean_origins):
+        a, _ = clean_origins
+        for path, (status, body, _) in _listing(1).items():
+            a.serve(path, body, status)
+        session = StealthySession(**_session_kwargs())
+        session.start()
+        try:
+            marker = session.paginate(a.url + "/list?page=1", page_limit=1, page_delay=0)
+            with patch.object(SyncNavigationGuard, "cleanup", side_effect=RuntimeError("cleanup is broken")):
+                with pytest.raises(RuntimeError, match="cleanup is broken"):
+                    next(marker)
+            a.reset()
+            with pytest.raises(RuntimeError, match=PAGINATION_FAILED_MESSAGE):
+                session.paginate(a.url + "/list?page=1", page_limit=1, page_delay=0)
+            with pytest.raises(RuntimeError, match=PAGINATION_FAILED_MESSAGE):
+                session.fetch(a.url + "/list?page=1")
+            assert a.paths() == []
+            session.close()
+            assert session._is_alive is False
+        finally:
+            if session._is_alive:
+                session.close()
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+class TestAsyncFailedSessionReuse:
+    """The asynchronous twins of the failed-session reuse tests."""
+
+    async def test_paginator_created_before_failure_cannot_advance(self, clean_origins):
+        a, _ = clean_origins
+        for path, (status, body, _) in _listing(2).items():
+            a.serve(path, body, status)
+        async with AsyncStealthySession(**_session_kwargs()) as session:
+            created_before = session.paginate(a.url + "/list?page=1", page_limit=2, page_delay=0)
+            created_first = session.paginate(a.url + "/list?page=1", page_limit=2, page_delay=0)
+            with patch.object(AsyncNavigationGuard, "cleanup", side_effect=RuntimeError("cleanup is broken")):
+                with pytest.raises(RuntimeError, match="cleanup is broken"):
+                    await created_first.__anext__()
+            assert session._pagination_failed is True
+            a.reset()
+            with pytest.raises(RuntimeError, match=PAGINATION_FAILED_MESSAGE):
+                await created_before.__anext__()
+            assert a.paths() == []
+            assert created_before.stop_reason == "error"
+            gate = session._pagination_gate
+            assert gate.exclusive is False and gate._active == 0
+            with pytest.raises(RuntimeError, match=PAGINATION_FAILED_MESSAGE):
+                await session.fetch(a.url + "/after")
+            assert a.paths() == []
+        assert session._is_alive is False
+
+    async def test_partially_consumed_paginator_cannot_resume(self, clean_origins):
+        a, _ = clean_origins
+        for path, (status, body, _) in _listing(3).items():
+            a.serve(path, body, status)
+        async with AsyncStealthySession(**_session_kwargs()) as session:
+            created_before = session.paginate(a.url + "/list?page=1", page_limit=3, page_delay=0)
+            assert (await created_before.__anext__()).status == 200
+            created_first = session.paginate(a.url + "/list?page=1", page_limit=3, page_delay=0)
+            with patch.object(AsyncNavigationGuard, "cleanup", side_effect=RuntimeError("cleanup is broken")):
+                with pytest.raises(RuntimeError, match="cleanup is broken"):
+                    await created_first.__anext__()
+            assert session._pagination_failed is True
+            with pytest.raises(RuntimeError, match=PAGINATION_FAILED_MESSAGE):
+                await created_before.__anext__()
+            assert a.paths() == ["/list?page=1"] * 2
+            assert created_before.stop_reason == "error"
+            gate = session._pagination_gate
+            assert gate.exclusive is False and gate._active == 0
+
+    async def test_new_paginators_ordinary_fetches_and_shutdown_after_failure(self, clean_origins):
+        a, _ = clean_origins
+        for path, (status, body, _) in _listing(1).items():
+            a.serve(path, body, status)
+        session = AsyncStealthySession(**_session_kwargs())
+        await session.start()
+        try:
+            marker = session.paginate(a.url + "/list?page=1", page_limit=1, page_delay=0)
+            with patch.object(AsyncNavigationGuard, "cleanup", side_effect=RuntimeError("cleanup is broken")):
+                with pytest.raises(RuntimeError, match="cleanup is broken"):
+                    await marker.__anext__()
+            a.reset()
+            with pytest.raises(RuntimeError, match=PAGINATION_FAILED_MESSAGE):
+                session.paginate(a.url + "/list?page=1", page_limit=1, page_delay=0)
+            with pytest.raises(RuntimeError, match=PAGINATION_FAILED_MESSAGE):
+                await session.fetch(a.url + "/list?page=1")
+            assert a.paths() == []
             await session.close()
             assert session._is_alive is False
         finally:

@@ -358,6 +358,11 @@ class StealthySession(SyncSession, StealthySessionMixin):
 
         def step_fetch(step_url, **step_options):
             gate.acquire_exclusive()
+            # The session may have failed in another traversal since this paginator was created;
+            # check again before touching anything, and hand the gate registration straight back
+            if self._pagination_failed:
+                gate.release_exclusive()
+                raise RuntimeError(PAGINATION_FAILED_MESSAGE)
             guard = SyncNavigationGuard(self, step_url)
             try:
                 guard.install_context_hooks()
@@ -845,6 +850,11 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
 
         async def step_fetch(step_url, **step_options):
             gate.acquire_exclusive()
+            # The session may have failed in another traversal since this paginator was created;
+            # check again before touching anything, and hand the gate registration straight back
+            if self._pagination_failed:
+                gate.release_exclusive()
+                raise RuntimeError(PAGINATION_FAILED_MESSAGE)
             guard = AsyncNavigationGuard(self, step_url)
             try:
                 await guard.install_context_hooks()
