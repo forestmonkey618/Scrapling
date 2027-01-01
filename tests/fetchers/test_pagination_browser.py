@@ -523,3 +523,321 @@ class TestAsyncStealthPagination:
             async for _ in pages:
                 break
             assert (await session.fetch(a.url + "/after")).status == 200
+
+
+# --------------------------------- terminal main-frame blocks (a prohibited navigation the page sets up late)
+
+_DELAYED_NAVIGATION = "<script>setTimeout(() => location.replace({target!r}), 100)</script>"
+
+
+def _page_with_delayed_navigation(target):
+    return (
+        "<html><body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a>"
+        + _DELAYED_NAVIGATION.format(target=target)
+        + "</body></html>"
+    )
+
+
+@pytest.mark.browser
+class TestSyncTerminalBlocks:
+    def test_delayed_same_origin_navigation_ends_the_traversal(self, clean_origins):
+        a, _ = clean_origins
+        a.serve(
+            "/list?page=1",
+            _page_with_delayed_navigation("/hijack"),
+        )
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        a.serve("/hijack", "<html><body><h1>hijacked</h1></body></html>")
+        with StealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = list(pages)
+        assert responses == []
+        assert pages.stop_reason == "redirect"
+        assert pages.last_response is None
+        # The initial navigation went through; the blocked one and every later listing page did not
+        assert a.paths() == ["/list?page=1"]
+
+    def test_delayed_cross_origin_navigation_ends_the_traversal(self, clean_origins):
+        a, b = clean_origins
+        a.serve("/list?page=1", _page_with_delayed_navigation(b.url + "/collect"))
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        b.serve("/collect", "<html><body><h1>B secret</h1></body></html>")
+        with StealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = list(pages)
+        assert responses == []
+        assert pages.stop_reason == "cross_origin"
+        assert pages.last_response is None
+        assert a.paths() == ["/list?page=1"]
+        assert b.paths() == []
+
+    def test_delayed_meta_refresh_same_origin_ends_the_traversal(self, clean_origins):
+        a, _ = clean_origins
+        body = (
+            "<html><head><meta http-equiv='refresh' content='0; url=/hijack'></head>"
+            "<body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a></body></html>"
+        )
+        a.serve("/list?page=1", body)
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        a.serve("/hijack", "<html><body><h1>hijacked</h1></body></html>")
+        with StealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = list(pages)
+        assert responses == []
+        assert pages.stop_reason == "redirect"
+        assert pages.last_response is None
+        assert a.paths() == ["/list?page=1"]
+
+    def test_delayed_meta_refresh_cross_origin_ends_the_traversal(self, clean_origins):
+        a, b = clean_origins
+        body = (
+            "<html><head><meta http-equiv='refresh' content='0; url="
+            + b.url
+            + "/collect'></head>"
+            "<body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a></body></html>"
+        )
+        a.serve("/list?page=1", body)
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        b.serve("/collect", "<html><body><h1>B secret</h1></body></html>")
+        with StealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = list(pages)
+        assert responses == []
+        assert pages.stop_reason == "cross_origin"
+        assert pages.last_response is None
+        assert b.paths() == []
+
+    def test_delayed_navigation_in_a_later_step_keeps_the_earlier_page(self, clean_origins):
+        a, b = clean_origins
+        a.serve("/list?page=1", "<html><body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a></body></html>")
+        a.serve("/list?page=2", "<html><body><h1>P2</h1>" + _DELAYED_NAVIGATION.format(target=b.url + "/collect") + "</body></html>")
+        b.serve("/collect", "<html><body><h1>B secret</h1></body></html>")
+        with StealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = list(pages)
+        assert [response.url for response in responses] == [a.url + "/list?page=1"]
+        assert pages.stop_reason == "cross_origin"
+        # The earlier page is the last response the caller may rely on; the blocked step produced none
+        assert pages.last_response is not None
+        assert pages.last_response.url == a.url + "/list?page=1"
+        assert pages.last_response.status == 200
+        assert a.paths() == ["/list?page=1", "/list?page=2"]
+        assert b.paths() == []
+
+    def test_delayed_same_origin_navigation_in_a_later_step_stops_with_redirect(self, clean_origins):
+        a, _ = clean_origins
+        a.serve("/list?page=1", "<html><body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a></body></html>")
+        a.serve("/list?page=2", "<html><body><h1>P2</h1>" + _DELAYED_NAVIGATION.format(target="/hijack") + "</body></html>")
+        a.serve("/hijack", "<html><body><h1>hijacked</h1></body></html>")
+        with StealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = list(pages)
+        assert [response.url for response in responses] == [a.url + "/list?page=1"]
+        assert pages.stop_reason == "redirect"
+        assert pages.last_response is not None
+        assert pages.last_response.url == a.url + "/list?page=1"
+        assert a.paths() == ["/list?page=1", "/list?page=2"]
+
+    def test_popup_only_block_does_not_end_the_traversal(self, clean_origins):
+        a, b = clean_origins
+        a.serve(
+            "/list?page=1",
+            "<html><body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a>"
+            f"<script>window.open('{b.url}/popup', '_blank')</script></body></html>",
+        )
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        b.serve("/popup", "<html><body><h1>Popup</h1></body></html>")
+        with StealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = list(pages)
+        assert [response.url for response in responses] == [a.url + "/list?page=1", a.url + "/list?page=2"]
+        assert pages.stop_reason == "no_next_page"
+        assert b.paths() == []
+
+    def test_popup_and_main_frame_block_together_end_the_traversal(self, clean_origins):
+        a, b = clean_origins
+        body = (
+            "<html><body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a>"
+            f"<script>window.open('{b.url}/popup', '_blank')</script>"
+            + _DELAYED_NAVIGATION.format(target="/hijack")
+            + "</body></html>"
+        )
+        a.serve("/list?page=1", body)
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        a.serve("/hijack", "<html><body><h1>hijacked</h1></body></html>")
+        b.serve("/popup", "<html><body><h1>Popup</h1></body></html>")
+        with StealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = list(pages)
+        # The main-frame block is terminal; the popup block alone would not have been
+        assert responses == []
+        assert pages.stop_reason == "redirect"
+        assert pages.last_response is None
+        assert a.paths() == ["/list?page=1"]
+        assert b.paths() == []
+
+    def test_session_usable_after_a_terminal_block(self, clean_origins):
+        a, _ = clean_origins
+        a.serve("/list?page=1", _page_with_delayed_navigation("/hijack"))
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        a.serve("/hijack", "<html><body><h1>hijacked</h1></body></html>")
+        a.serve("/after", "<html><body><h1>After</h1></body></html>")
+        with StealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            assert list(pages) == []
+            assert pages.stop_reason == "redirect"
+            # An ordinary fetch works again ...
+            assert session.fetch(a.url + "/after").status == 200
+            # ... and a fresh guarded step can be armed afterwards
+            clean = session.paginate(a.url + "/list?page=2", page_limit=1, page_delay=0)
+            assert [response.status for response in clean] == [200]
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+class TestAsyncTerminalBlocks:
+    async def test_delayed_same_origin_navigation_ends_the_traversal(self, clean_origins):
+        a, _ = clean_origins
+        a.serve("/list?page=1", _page_with_delayed_navigation("/hijack"))
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        a.serve("/hijack", "<html><body><h1>hijacked</h1></body></html>")
+        async with AsyncStealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = [response async for response in pages]
+        assert responses == []
+        assert pages.stop_reason == "redirect"
+        assert pages.last_response is None
+        assert a.paths() == ["/list?page=1"]
+
+    async def test_delayed_cross_origin_navigation_ends_the_traversal(self, clean_origins):
+        a, b = clean_origins
+        a.serve("/list?page=1", _page_with_delayed_navigation(b.url + "/collect"))
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        b.serve("/collect", "<html><body><h1>B secret</h1></body></html>")
+        async with AsyncStealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = [response async for response in pages]
+        assert responses == []
+        assert pages.stop_reason == "cross_origin"
+        assert pages.last_response is None
+        assert a.paths() == ["/list?page=1"]
+        assert b.paths() == []
+
+    async def test_delayed_meta_refresh_same_origin_ends_the_traversal(self, clean_origins):
+        a, _ = clean_origins
+        body = (
+            "<html><head><meta http-equiv='refresh' content='0; url=/hijack'></head>"
+            "<body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a></body></html>"
+        )
+        a.serve("/list?page=1", body)
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        a.serve("/hijack", "<html><body><h1>hijacked</h1></body></html>")
+        async with AsyncStealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = [response async for response in pages]
+        assert responses == []
+        assert pages.stop_reason == "redirect"
+        assert pages.last_response is None
+        assert a.paths() == ["/list?page=1"]
+
+    async def test_delayed_meta_refresh_cross_origin_ends_the_traversal(self, clean_origins):
+        a, b = clean_origins
+        body = (
+            "<html><head><meta http-equiv='refresh' content='0; url="
+            + b.url
+            + "/collect'></head>"
+            "<body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a></body></html>"
+        )
+        a.serve("/list?page=1", body)
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        b.serve("/collect", "<html><body><h1>B secret</h1></body></html>")
+        async with AsyncStealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = [response async for response in pages]
+        assert responses == []
+        assert pages.stop_reason == "cross_origin"
+        assert pages.last_response is None
+        assert b.paths() == []
+
+    async def test_delayed_navigation_in_a_later_step_keeps_the_earlier_page(self, clean_origins):
+        a, b = clean_origins
+        a.serve("/list?page=1", "<html><body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a></body></html>")
+        a.serve(
+            "/list?page=2", "<html><body><h1>P2</h1>" + _DELAYED_NAVIGATION.format(target=b.url + "/collect") + "</body></html>"
+        )
+        b.serve("/collect", "<html><body><h1>B secret</h1></body></html>")
+        async with AsyncStealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = [response async for response in pages]
+        assert [response.url for response in responses] == [a.url + "/list?page=1"]
+        assert pages.stop_reason == "cross_origin"
+        assert pages.last_response is not None
+        assert pages.last_response.url == a.url + "/list?page=1"
+        assert pages.last_response.status == 200
+        assert a.paths() == ["/list?page=1", "/list?page=2"]
+        assert b.paths() == []
+
+    async def test_delayed_same_origin_navigation_in_a_later_step_stops_with_redirect(self, clean_origins):
+        a, _ = clean_origins
+        a.serve("/list?page=1", "<html><body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a></body></html>")
+        a.serve("/list?page=2", "<html><body><h1>P2</h1>" + _DELAYED_NAVIGATION.format(target="/hijack") + "</body></html>")
+        a.serve("/hijack", "<html><body><h1>hijacked</h1></body></html>")
+        async with AsyncStealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = [response async for response in pages]
+        assert [response.url for response in responses] == [a.url + "/list?page=1"]
+        assert pages.stop_reason == "redirect"
+        assert pages.last_response is not None
+        assert pages.last_response.url == a.url + "/list?page=1"
+        assert a.paths() == ["/list?page=1", "/list?page=2"]
+
+    async def test_popup_only_block_does_not_end_the_traversal(self, clean_origins):
+        a, b = clean_origins
+        a.serve(
+            "/list?page=1",
+            "<html><body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a>"
+            f"<script>window.open('{b.url}/popup', '_blank')</script></body></html>",
+        )
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        b.serve("/popup", "<html><body><h1>Popup</h1></body></html>")
+        async with AsyncStealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = [response async for response in pages]
+        assert [response.url for response in responses] == [a.url + "/list?page=1", a.url + "/list?page=2"]
+        assert pages.stop_reason == "no_next_page"
+        assert b.paths() == []
+
+    async def test_popup_and_main_frame_block_together_end_the_traversal(self, clean_origins):
+        a, b = clean_origins
+        body = (
+            "<html><body><h1>P1</h1><a rel='next' href='/list?page=2'>Next</a>"
+            f"<script>window.open('{b.url}/popup', '_blank')</script>"
+            + _DELAYED_NAVIGATION.format(target="/hijack")
+            + "</body></html>"
+        )
+        a.serve("/list?page=1", body)
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        a.serve("/hijack", "<html><body><h1>hijacked</h1></body></html>")
+        b.serve("/popup", "<html><body><h1>Popup</h1></body></html>")
+        async with AsyncStealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = [response async for response in pages]
+        assert responses == []
+        assert pages.stop_reason == "redirect"
+        assert pages.last_response is None
+        assert a.paths() == ["/list?page=1"]
+        assert b.paths() == []
+
+    async def test_session_usable_after_a_terminal_block(self, clean_origins):
+        a, _ = clean_origins
+        a.serve("/list?page=1", _page_with_delayed_navigation("/hijack"))
+        a.serve("/list?page=2", "<html><body><h1>P2</h1></body></html>")
+        a.serve("/hijack", "<html><body><h1>hijacked</h1></body></html>")
+        a.serve("/after", "<html><body><h1>After</h1></body></html>")
+        async with AsyncStealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            assert [response async for response in pages] == []
+            assert pages.stop_reason == "redirect"
+            assert (await session.fetch(a.url + "/after")).status == 200
+            clean = session.paginate(a.url + "/list?page=2", page_limit=1, page_delay=0)
+            assert [response.status async for response in clean] == [200]

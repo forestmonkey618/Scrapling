@@ -286,6 +286,9 @@ class _BaseNavigationGuard:
         self.popups: List[Any] = []
         self.pending: List[Any] = []
         self.blocked: List[Tuple[StopReason, str, bool]] = []
+        # Blocks recorded against a step's own main frame, a subset of `blocked`. Only these are terminal
+        # for the traversal; a blocked popup or new tab never ends it.
+        self.main_frame_blocks: List[Tuple[StopReason, str, bool]] = []
         self.failure: Optional[BaseException] = None
         self._on_page: Any = None
         self._route_handler: Any = None
@@ -307,17 +310,26 @@ class _BaseNavigationGuard:
     def _pool_pages(self) -> List[Any]:
         return [page_info.page for page_info in list(self.session.page_pool.pages)]
 
-    def _record_block(self, reason: StopReason, url: str, redirected: bool) -> None:
+    def _record_block(
+        self, reason: StopReason, url: str, redirected: bool, *, terminal_main_frame: bool = False
+    ) -> None:
         self.blocked.append((reason, url, redirected))
+        if terminal_main_frame:
+            self.main_frame_blocks.append((reason, url, redirected))
         log.warning(f"Pagination: blocked {url} before it was transmitted ({reason})")
+
+    def terminal_block(self) -> Optional[Tuple[StopReason, str, bool]]:
+        """The last block recorded against the step's own main frame, if any.
+
+        Only a blocked main-frame navigation of the step page ends the traversal; a blocked popup or new
+        tab never does.
+        """
+        return self.main_frame_blocks[-1] if self.main_frame_blocks else None
 
     def record_failure(self, error: BaseException) -> None:
         if self.failure is None:
             self.failure = error
         log.error(f"Pagination: guard failure: {error!r}")
-
-    def last_block(self) -> Optional[Tuple[StopReason, str, bool]]:
-        return self.blocked[-1] if self.blocked else None
 
     def log_secondary_blocks(self) -> None:
         """Report navigation attempts by the page itself that were blocked after the page was fetched."""
@@ -408,15 +420,26 @@ class _BaseNavigationGuard:
 
     def _browser_fetch_decision(
         self, url: str, frame_id: Optional[str], redirected: bool
-    ) -> Optional[Tuple[StopReason, str]]:
+    ) -> Tuple[Optional[Tuple[StopReason, str]], bool]:
+        """Decide the fate of a paused document; also report whether a block belongs to the step's main frame.
+
+        Returns ``(decision, terminal)``: ``decision`` is ``None`` to continue the request, or the
+        ``(reason, detail)`` to block it before transmission; ``terminal`` is True exactly when a block
+        was decided for the step page's main frame, which ends the traversal. A block in an untracked
+        target (a popup or new tab) is not terminal.
+        """
         role, state = self._document_role(frame_id)
         if role == "main" and state is not None:
-            return self._decision(state, url, "Document", frame_id, redirected)
+            decision = self._decision(state, url, "Document", frame_id, redirected)
+            return decision, decision is not None
         if role == "sub":
             # A subframe navigation is none of the pagination's business
-            return None
+            return None, False
         reason = _block_reason(url, self.origin)
-        return reason, f"document navigation in an untracked target blocked before transmission ({url})"
+        return (
+            reason,
+            f"document navigation in an untracked target blocked before transmission ({url})",
+        ), False
 
     def _browser_headers(self, url: str, headers: Mapping[str, str]):
         if not self.protected_headers:
@@ -427,18 +450,23 @@ class _BaseNavigationGuard:
 
     def _browser_pause_outcome(
         self, params
-    ) -> Tuple[Optional[str], str, bool, Optional[Tuple[StopReason, str]], Optional[Dict[str, str]]]:
-        """Decide the fate of one request paused at the browser's network service."""
+    ) -> Tuple[Optional[str], str, bool, Optional[Tuple[StopReason, str]], Optional[Dict[str, str]], bool]:
+        """Decide the fate of one request paused at the browser's network service.
+
+        The last element reports whether the decision blocks the step page's own main frame, which ends
+        the traversal; a decision about an untracked target (a popup or new tab) is not terminal.
+        """
         request = params.get("request") or {}
         request_id = params.get("requestId")
         url = request.get("url") or ""
         headers = request.get("headers") or {}
         redirected = bool(params.get("redirectedRequestId"))
         decision = None
+        terminal = False
         if (params.get("resourceType") or "").lower() == "document":
-            decision = self._browser_fetch_decision(url, params.get("frameId"), redirected)
+            decision, terminal = self._browser_fetch_decision(url, params.get("frameId"), redirected)
         stripped = self._browser_headers(url, headers)
-        return request_id, url, redirected, decision, stripped
+        return request_id, url, redirected, decision, stripped, terminal
 
     def _new_page(self, page: Any) -> bool:
         """Note a target the context opened. Returns True when the caller should track it as a popup.
@@ -615,10 +643,10 @@ class SyncNavigationGuard(_BaseNavigationGuard):
         self._browser_fetch_installed = True
 
     def _on_browser_paused(self, params) -> None:
-        request_id, url, redirected, decision, stripped = self._browser_pause_outcome(params)
+        request_id, url, redirected, decision, stripped, terminal = self._browser_pause_outcome(params)
         if decision is not None:
             reason, detail = decision
-            self._record_block(reason, url, redirected)
+            self._record_block(reason, url, redirected, terminal_main_frame=terminal)
             log.warning(f"Pagination: {detail}")
             if request_id:
                 self._browser_cdp.send(
@@ -831,10 +859,10 @@ class AsyncNavigationGuard(_BaseNavigationGuard):
         self._browser_fetch_installed = True
 
     async def _on_browser_paused(self, params) -> None:
-        request_id, url, redirected, decision, stripped = self._browser_pause_outcome(params)
+        request_id, url, redirected, decision, stripped, terminal = self._browser_pause_outcome(params)
         if decision is not None:
             reason, detail = decision
-            self._record_block(reason, url, redirected)
+            self._record_block(reason, url, redirected, terminal_main_frame=terminal)
             log.warning(f"Pagination: {detail}")
             if request_id:
                 await self._browser_cdp.send(

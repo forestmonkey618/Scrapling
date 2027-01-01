@@ -366,15 +366,19 @@ class StealthySession(SyncSession, StealthySessionMixin):
                 except Exception:
                     if guard.failure is not None:
                         raise RuntimeError(f"the guarded pagination step failed: {guard.failure}") from guard.failure
-                    last_block = guard.last_block()
-                    if last_block is not None:
-                        reason, target, _ = last_block
+                    terminal_block = guard.terminal_block()
+                    if terminal_block is not None:
+                        reason, target, _ = terminal_block
                         raise _BlockedNavigation(
                             reason, f"navigation to {target} blocked before transmission"
                         ) from None
                     raise
                 if guard.failure is not None:
                     raise RuntimeError(f"the guarded pagination step failed: {guard.failure}")
+                terminal_block = guard.terminal_block()
+                if terminal_block is not None:
+                    reason, target, _ = terminal_block
+                    raise _BlockedNavigation(reason, f"navigation to {target} blocked before transmission")
                 guard.log_secondary_blocks()
                 return response
             finally:
@@ -387,6 +391,13 @@ class StealthySession(SyncSession, StealthySessionMixin):
                         _add_exception_note(in_flight, f"Pagination cleanup also failed: {cleanup_error!r}")
                     else:
                         raise
+                else:
+                    if in_flight is None:
+                        # A main-frame navigation blocked during the step's final moments still ends it
+                        terminal_block = guard.terminal_block()
+                        if terminal_block is not None:
+                            reason, target, _ = terminal_block
+                            raise _BlockedNavigation(reason, f"navigation to {target} blocked before transmission")
                 finally:
                     gate.release_exclusive()
 
@@ -841,15 +852,19 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
                 except Exception:
                     if guard.failure is not None:
                         raise RuntimeError(f"the guarded pagination step failed: {guard.failure}") from guard.failure
-                    last_block = guard.last_block()
-                    if last_block is not None:
-                        reason, target, _ = last_block
+                    terminal_block = guard.terminal_block()
+                    if terminal_block is not None:
+                        reason, target, _ = terminal_block
                         raise _BlockedNavigation(
                             reason, f"navigation to {target} blocked before transmission"
                         ) from None
                     raise
                 if guard.failure is not None:
                     raise RuntimeError(f"the guarded pagination step failed: {guard.failure}")
+                terminal_block = guard.terminal_block()
+                if terminal_block is not None:
+                    reason, target, _ = terminal_block
+                    raise _BlockedNavigation(reason, f"navigation to {target} blocked before transmission")
                 guard.log_secondary_blocks()
                 return response
             finally:
@@ -885,6 +900,12 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
                         raise cleanup_error
                 if cancelled and in_flight is None:
                     raise CancelledError()
+                if in_flight is None and cleanup_error is None:
+                    # A main-frame navigation blocked during the step's final moments still ends it
+                    terminal_block = guard.terminal_block()
+                    if terminal_block is not None:
+                        reason, target, _ = terminal_block
+                        raise _BlockedNavigation(reason, f"navigation to {target} blocked before transmission")
 
         return AsyncPaginator(
             step_fetch,
