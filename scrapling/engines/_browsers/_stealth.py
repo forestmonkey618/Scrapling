@@ -410,6 +410,7 @@ class StealthySession(SyncSession, StealthySessionMixin):
             detect_duplicate_content=detect_duplicate_content,
             first_options=merged,
             next_options=merged,
+            idna_hosts=True,
         )
 
     def _fetch_impl(self, url: str, retries: Optional[int] = None, **kwargs: Unpack[StealthFetchParams]) -> Response:
@@ -916,6 +917,7 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
             detect_duplicate_content=detect_duplicate_content,
             first_options=merged,
             next_options=merged,
+            idna_hosts=True,
         )
 
     async def _fetch_impl(

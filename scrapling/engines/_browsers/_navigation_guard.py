@@ -47,6 +47,7 @@ from urllib.parse import urlsplit
 from scrapling.core.utils import log
 from scrapling.core._types import Mapping
 from scrapling.engines.toolbelt.pagination import StopReason
+from scrapling.engines.toolbelt.custom import _netloc_spelling, _normalized_host
 
 GUARD_ERROR_REASON = "BlockedByClient"
 
@@ -88,24 +89,37 @@ _ALLOWED_CONTEXT_ARGS = frozenset(
 
 
 def origin_of(url: str) -> Optional[Tuple[str, str, int]]:
-    """Return the (scheme, host, port) origin of ``url``, or ``None`` when it cannot be determined."""
+    """Return the (scheme, host, port) origin of ``url``, or ``None`` when it cannot be determined.
+
+    The host is normalized the way Chromium serializes it (compressed IPv6, dotted-quad IPv4,
+    IDNA A-labels), so a URL spelled the way Python prints it and the same URL spelled
+    the way the browser reports it compare equal; non-ASCII names are compared after IDNA encoding,
+    because the browser itself always reports the A-label spelling. A host that cannot be normalized
+    with certainty is rejected, which ends the step rather than allowing a destination that is not
+    fully known.
+    """
     try:
         parts = urlsplit(url)
     except ValueError:
         return None
-    scheme = (parts.scheme or "").lower()
-    if scheme not in ("http", "https"):
-        return None
-    host = parts.hostname
-    if not host:
+    if "@" in parts.netloc:
+        # Credentials in a URL are never produced by a guarded step; reject them here as well
         return None
     try:
-        port = parts.port
+        scheme, host, port = _netloc_spelling(url)
     except ValueError:
+        return None
+    if scheme not in ("http", "https"):
+        return None
+    if not host:
         return None
     if port is None:
         port = 443 if scheme == "https" else 80
-    return (scheme, host.lower(), port)
+    try:
+        host = _normalized_host(host, idna_hosts=True)
+    except ValueError:
+        return None
+    return (scheme, host, port)
 
 
 def _header_list(headers: Mapping[str, str]) -> List[Dict[str, str]]:

@@ -3,8 +3,10 @@ Functions related to custom types or type checking
 """
 
 import re
+import unicodedata
 from typing import NamedTuple
 from urllib.parse import urlparse
+from ipaddress import IPv4Address, IPv6Address
 from functools import lru_cache
 
 from scrapling.core.utils import log
@@ -333,19 +335,176 @@ def _extract_page_number(url: str) -> Optional[int]:
     return None
 
 
-def _origin_key(url: str) -> tuple:
+def _ipv4_number(label: str) -> int:
+    """Parse one label of an IPv4 address the way the URL standard does (decimal, ``0x`` hex or leading-zero octal).
+
+    :raises ValueError: If the label is not a valid number in its detected base, or is negative.
+    """
+    if not label:
+        raise ValueError("empty IPv4 label")
+    radix = 10
+    if len(label) > 2 and label[:2].lower() == "0x":
+        radix, label = 16, label[2:]
+    elif len(label) > 1 and label[0] == "0":
+        radix, label = 8, label[1:]
+    try:
+        number = int(label, radix)
+    except ValueError:
+        raise ValueError("IPv4 label is not a valid number") from None
+    if number < 0:
+        raise ValueError("IPv4 label is negative")
+    return number
+
+
+def _parse_ipv4_address(core: str):
+    """Parse an IPv4 address in any of the notations browsers accept, or decide it is not one.
+
+    Chromium (following the URL standard) reads a host whose final label is a number as an IPv4 address:
+    one to four parts, each decimal, octal or hexadecimal, the last part filling the remaining bytes.
+
+    :return: The dotted-quad spelling of the address, or ``None`` when the host does not end in a number,
+        which makes it a domain name.
+    :raises ValueError: When the host ends in a number but is not a valid IPv4 address. Ambiguous forms are
+        rejected rather than guessed.
+    """
+    labels = core.split(".")
+    try:
+        _ipv4_number(labels[-1])
+    except ValueError:
+        return None
+    if len(labels) > 4:
+        raise ValueError("an IPv4 address has at most four parts")
+    numbers = [_ipv4_number(label) for label in labels]
+    for part in numbers[:-1]:
+        if part > 255:
+            raise ValueError("an IPv4 octet is at most 255")
+    remaining = 5 - len(numbers)  # bytes the final part fills
+    if numbers[-1] >= 256**remaining:
+        raise ValueError("the final IPv4 part is out of range")
+    value = 0
+    for part in numbers[:-1]:
+        value = value * 256 + part
+    value = value * 256**remaining + numbers[-1]
+    return str(IPv4Address(value))
+
+
+def _normalized_host(host: str, *, idna_hosts: bool = False) -> str:
+    """Normalize a hostname for origin comparison, so equal hosts spell the same.
+
+    - IPv6 addresses are compressed (``[0:0:0:0:0:0:0:1]`` and ``[::1]`` both become ``::1``).
+    - IPv4 addresses, including the notations with fewer than four parts, octal and hexadecimal labels,
+        and the 32-bit integer form, are expanded to the dotted quad (``127.1`` and ``2130706433``
+        both become ``127.0.0.1``).
+    - ASCII host names are lowercased. A trailing dot is kept.
+    - A host name with non-ASCII characters is compared exactly as it is written — no other spelling
+        of it is taken for the same host — unless ``idna_hosts`` is set, in which case it is
+        IDNA-encoded to its A-label form (``bücher.de`` becomes ``xn--bcher-kva.de``), after NFC
+        normalization. ``idna_hosts`` is used by the browser sessions, where the engine itself
+        reports the IDNA spelling of the destination, so the spelling the user wrote and the
+        spelling the browser reports must compare equal. The HTTP sessions keep the strict
+        as-written comparison: whether two spellings name the same host is decided by the strict
+        rule, never guessed.
+
+    :raises ValueError: When the host cannot be normalized with certainty (a malformed IPv6 address, an
+        ambiguous IPv4-like host, or a percent sign or control character in the name).
+        Ambiguous hosts are rejected, never guessed.
+    """
+    if not host:
+        raise ValueError("hostname is empty")
+    for char in host:
+        if ord(char) < 33 or ord(char) == 127:
+            raise ValueError("hostname contains a control character or space")
+    if "%" in host:
+        raise ValueError("percent-encoded host names are not supported")
+    if ":" in host:
+        # A bracketed IPv6 address (urlsplit strips the brackets), in any notation Chromium prints
+        return str(IPv6Address(host))
+    trailing_dot = host.endswith(".")
+    core = host[:-1] if trailing_dot else host
+    if not core:
+        raise ValueError("hostname is empty")
+    ipv4 = _parse_ipv4_address(core)
+    if ipv4 is not None:
+        return ipv4
+    if core.isascii():
+        # IDNA never changes an ASCII name; lowercasing is all there is to do with it
+        name = core.lower()
+    elif idna_hosts:
+        name = unicodedata.normalize("NFC", core).encode("idna").decode("ascii").lower()
+    else:
+        name = core  # exactly as it is written: no other non-ASCII spelling is the same host
+    return name + "." if trailing_dot else name
+
+
+def _strict_port(text: str) -> Optional[int]:
+    """Parse a port string strictly: ASCII digits only (or empty for the default port).
+
+    :raises ValueError: If the port is not a plain ASCII number.
+    """
+    if not text:
+        return None
+    if not (text.isascii() and text.isdigit()):
+        raise ValueError("port is not a number")
+    port = int(text)
+    if port > 65535:
+        raise ValueError("port out of range")
+    return port
+
+
+def _netloc_spelling(url: str) -> tuple[str, str, Optional[int]]:
+    """Split ``url`` into (scheme, host-as-written, explicit port), without lowercasing the host.
+
+    ``urlsplit().hostname`` lowercases the host name, which would make two differently written
+    non-ASCII host names compare equal; this splitter keeps the spelling so the comparison can be
+    decided by the normalization rules instead. The explicit port is ``None`` when it is absent or
+    empty (an empty port means the scheme's default port).
+
+    :raises ValueError: If the port is out of range or not a number.
+    """
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc
+    authority = netloc.rsplit("@", 1)[-1]  # userinfo carries nothing the origin cares about
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end == -1:
+            raise ValueError("unterminated bracketed IPv6 address")
+        host = authority[1:end]
+        rest = authority[end + 1 :]
+        if not rest:
+            port: Optional[int] = None
+        elif rest.startswith(":"):
+            text = rest[1:]
+            port = _strict_port(text)
+        else:
+            raise ValueError("unexpected characters after the bracketed host")
+    else:
+        host, colon, text = authority.rpartition(":")
+        if colon:
+            port = _strict_port(text)  # empty port == default port
+        else:
+            host, port = authority, None
+    return scheme, host, port
+
+
+def _origin_key(url: str, *, idna_hosts: bool = False) -> tuple:
     """Return a comparable (scheme, hostname, port) tuple for origin comparison.
 
     Default ports (80 for http, 443 for https) are normalized so that
-    ``http://example.com/`` and ``http://example.com:80/`` compare equal.
+    ``http://example.com/`` and ``http://example.com:80/`` compare equal. The hostname is normalized:
+    IPv6 addresses are compressed, IPv4 addresses are expanded to the dotted quad and ASCII names are
+    lowercased, so the same host spelled in different notations compares equal. A host name with
+    non-ASCII characters is compared exactly as it is written, unless ``idna_hosts`` is set, in which
+    case it is compared after IDNA encoding; ``idna_hosts`` is used by the browser sessions, in which
+    the engine reports the IDNA spelling itself.
 
-    :raises ValueError: If the URL's host or port cannot be parsed.
+    :raises ValueError: If the URL's host or port cannot be parsed or normalized.
     """
-    parsed = urlparse(url)
-    port = parsed.port
+    scheme, host, port = _netloc_spelling(url)
     if port is None:
-        port = 443 if parsed.scheme.lower() == "https" else 80
-    return (parsed.scheme.lower(), parsed.hostname.lower() if parsed.hostname else "", port)
+        port = 443 if scheme == "https" else 80
+    host = _normalized_host(host, idna_hosts=idna_hosts) if host else ""
+    return (scheme, host, port)
 
 
 class Response(Selector):
@@ -494,6 +653,11 @@ class Response(Selector):
 
         Detection uses deterministic signals in precedence order (first match wins):
 
+        Browser sessions set the internal ``_next_page_url_idna_hosts`` attribute on the response
+        before calling this, so candidate links and the current response URL are compared after
+        IDNA encoding; with the default, non-ASCII host names are compared exactly as they are
+        written.
+
         1. ``rel="next"`` on ``<link>``, ``<a>``, or ``<area>`` elements — multi-token
            and case-insensitive (e.g. ``rel="NEXT"``, ``rel="next archive"``).
         2. Accessibility labels (``aria-label`` / ``aria-labelledby``) that are the name
@@ -519,23 +683,24 @@ class Response(Selector):
         """
         seen: set[str] = set()
 
+        idna_hosts = getattr(self, "_next_page_url_idna_hosts", False)
         for url in self._iter_rel_next_candidates():
-            resolved = self._validate_next_url(url, seen)
+            resolved = self._validate_next_url(url, seen, idna_hosts)
             if resolved:
                 return resolved
 
         for url in self._iter_aria_label_candidates():
-            resolved = self._validate_next_url(url, seen)
+            resolved = self._validate_next_url(url, seen, idna_hosts)
             if resolved:
                 return resolved
 
         for url in self._iter_text_candidates():
-            resolved = self._validate_next_url(url, seen)
+            resolved = self._validate_next_url(url, seen, idna_hosts)
             if resolved:
                 return resolved
 
         for url in self._iter_page_number_candidates():
-            resolved = self._validate_next_url(url, seen)
+            resolved = self._validate_next_url(url, seen, idna_hosts)
             if resolved:
                 return resolved
 
@@ -623,7 +788,7 @@ class Response(Selector):
             if page_num is not None and page_num > current_page:
                 yield href
 
-    def _validate_next_url(self, href: str, seen: set[str]) -> Optional[str]:
+    def _validate_next_url(self, href: str, seen: set[str], idna_hosts: bool = False) -> Optional[str]:
         """Resolve and validate a candidate next-page URL.
 
         Returns the absolute URL if valid, or ``None`` if it should be skipped.
@@ -659,7 +824,7 @@ class Response(Selector):
         # Reject cross-origin URLs (same-origin restriction). A URL whose origin cannot be determined
         # (e.g. an invalid port makes ``_origin_key()`` raise ``ValueError``) is never same-origin.
         try:
-            if _origin_key(absolute) != _origin_key(current_url):
+            if _origin_key(absolute, idna_hosts=idna_hosts) != _origin_key(current_url, idna_hosts=idna_hosts):
                 return None
         except ValueError:
             return None

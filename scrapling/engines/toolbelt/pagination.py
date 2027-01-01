@@ -91,12 +91,16 @@ class _Step(NamedTuple):
         return max(0.0, self.not_before - now)
 
 
-def _target(url: str) -> _Target:
+def _target(url: str, *, idna_hosts: bool = False) -> _Target:
     """Check that `url` is an absolute http(s) URL the traversal may request and split it.
 
     Two URLs have the same origin when they agree on scheme, host and port, compared the way
-    `Response.next_page_url()` compares them, except that a host name with non-ASCII characters is compared
-    exactly as it is written.
+    `Response.next_page_url()` compares them: IPv6 addresses are compressed, IPv4 addresses are expanded
+    to the dotted quad and ASCII names are lowercased, so the same host spelled in different notations
+    compares equal; a host name with non-ASCII characters is compared exactly as it is written, unless
+    ``idna_hosts`` is set, in which case it is compared after IDNA encoding (the browser sessions set
+    it, because the browser itself reports the A-label spelling). A host that cannot be normalized with
+    certainty is rejected.
 
     Two URLs of one origin are the same page when they have the same path (an empty path is ``/``) and the
     same query string. The path and the query are compared as they are written: the order of the query
@@ -120,14 +124,9 @@ def _target(url: str) -> _Target:
     try:
         if authority["ipv6"]:
             IPv6Address(authority["ipv6"])  # Older patch releases of Python do not check a bracketed host
-        scheme, host, port = _origin_key(url)
+        scheme, host, port = _origin_key(url, idna_hosts=idna_hosts)
     except ValueError:
         raise ValueError("its host or port is malformed") from None
-
-    name = authority["name"]
-    if name and not name.isascii():
-        # Lowercasing is only certain to keep a host name the same host when the name is ASCII
-        host = name
 
     request_url = url.partition("#")[0]
     if not parts.path:
@@ -157,6 +156,7 @@ class _Traversal:
         "_step",
         "stop_reason",
         "last_response",
+        "_idna_hosts",
     )
 
     def __init__(
@@ -168,11 +168,12 @@ class _Traversal:
         detect_duplicate_content: bool,
         first_options: Optional[Mapping[str, Any]],
         next_options: Optional[Mapping[str, Any]],
+        idna_hosts: bool = False,
     ) -> None:
         if not isinstance(url, str):
             raise TypeError(f"The URL to paginate must be a string, got {type(url).__name__}")
         try:
-            start = _target(url)
+            start = _target(url, idna_hosts=idna_hosts)
         except ValueError as error:
             raise ValueError(f"Pagination cannot start from this URL: {error}") from None
 
@@ -222,6 +223,7 @@ class _Traversal:
         self._step = Lock()  # Held for the length of an iteration step
         self.stop_reason: Optional[StopReason] = None
         self.last_response: Optional[Response] = None
+        self._idna_hosts = idna_hosts
 
     def begin(self) -> None:
         """Enter an iteration step. Steps of one traversal never overlap, in tasks or in threads."""
@@ -272,7 +274,7 @@ class _Traversal:
         # The session sends these requests with redirects switched off, so a response comes from the URL that
         # was requested. Should one ever come from somewhere else, or after a redirect, it is not trusted.
         try:
-            final = _target(response.url)
+            final = _target(response.url, idna_hosts=self._idna_hosts)
         except (TypeError, ValueError):
             final = None
         if final is None or final.origin != self._start.origin:
@@ -309,7 +311,17 @@ class _Traversal:
 
     def _following_target(self, page: Response) -> Optional[_Target]:
         """Find and check the URL that follows `page`. ``None`` means the traversal is over."""
-        found: object = page.next_page_url() if self._next_url is None else self._next_url(page)
+        if self._next_url is None:
+            # The traversal knows whether the browser engine reported A-label hosts; tell the default
+            # detection by setting the internal flag on the response (kept out of the signature so
+            # the call stays compatible with one-argument ``next_page_url`` implementations).
+            try:
+                setattr(page, "_next_page_url_idna_hosts", self._idna_hosts)
+            except AttributeError:
+                pass
+            found = page.next_page_url()
+        else:
+            found = self._next_url(page)
         if found is None:
             self._stop("no_next_page", "the last page has no next-page link")
             return None
@@ -329,7 +341,7 @@ class _Traversal:
             # Checked here as well, because joining URLs drops some of these characters without a word
             if _UNSAFE_URL_CHARACTERS.search(candidate):
                 raise ValueError("it contains whitespace, a control character or a backslash")
-            target = _target(urljoin(page.url, candidate))
+            target = _target(urljoin(page.url, candidate), idna_hosts=self._idna_hosts)
         except ValueError as error:
             self._stop("invalid_next_url", f"the next-page URL cannot be used: {error}")
             return None
@@ -364,6 +376,7 @@ class _PaginatorBase:
         detect_duplicate_content: bool = True,
         first_options: Optional[Mapping[str, Any]] = None,
         next_options: Optional[Mapping[str, Any]] = None,
+        idna_hosts: bool = False,
     ) -> None:
         """
         :param fetch: The session's GET method. It is called as ``fetch(url, **options)``, once per page.
@@ -381,7 +394,14 @@ class _PaginatorBase:
         """
         self._fetch = fetch
         self._traversal = _Traversal(
-            url, page_limit, page_delay, next_url, detect_duplicate_content, first_options, next_options
+            url,
+            page_limit,
+            page_delay,
+            next_url,
+            detect_duplicate_content,
+            first_options,
+            next_options,
+            idna_hosts,
         )
 
     @property
