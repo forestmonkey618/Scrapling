@@ -280,14 +280,26 @@ class TestSyncStealthPagination:
                 f"<script>window.open('{b.url}/popup{n}', '_blank')</script></body></html>",
             )
             b.serve(f"/popup{n}", f"<html><body><h1>Popup {n}</h1></body></html>")
+        a.serve("/benign", "<html><body><h1>Benign</h1></body></html>")
         with StealthySession(**_session_kwargs()) as session:
+            # Snapshot the pages open before traversal; Playwright caches the Page wrapper, so
+            # identity comparison is stable and detects any owned page that outlives the steps
+            baseline_pages = set(session.context.pages)
             pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
             responses = list(pages)
+            # The guarded traversal completed all three steps
             assert [response.status for response in responses] == [200, 200, 200]
             assert pages.stop_reason == "no_next_page"
-            # Subsequent steps and operations on the session still work
-            assert session.fetch(a.url + "/list?page=1").status == 200
+            # No prohibited destination-server request was transmitted, not even during cleanup
+            assert b.paths() == []
+            # The guarded page pool gives back nothing of the step pages before any ordinary fetch runs
             assert session.get_pool_stats()["total_pages"] == 0
+            # No owned page (step or popup) is left open in the browser context
+            assert set(session.context.pages) <= baseline_pages
+            # An ordinary fetch of a benign endpoint that opens no popup still works, and it keeps
+            # its page in the pool, the way ordinary fetches do
+            assert session.fetch(a.url + "/benign").status == 200
+            assert session.get_pool_stats()["total_pages"] == 1
         assert b.paths() == []
 
     def test_paginate_blocks_popups(self, clean_origins):
@@ -432,14 +444,26 @@ class TestAsyncStealthPagination:
                 f"<script>window.open('{b.url}/popup{n}', '_blank')</script></body></html>",
             )
             b.serve(f"/popup{n}", f"<html><body><h1>Popup {n}</h1></body></html>")
+        a.serve("/benign", "<html><body><h1>Benign</h1></body></html>")
         async with AsyncStealthySession(**_session_kwargs()) as session:
+            # Snapshot the pages open before traversal; Playwright caches the Page wrapper, so
+            # identity comparison is stable and detects any owned page that outlives the steps
+            baseline_pages = set(session.context.pages)
             pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
             responses = [response async for response in pages]
+            # The guarded traversal completed all three steps
             assert [response.status for response in responses] == [200, 200, 200]
             assert pages.stop_reason == "no_next_page"
-            # Subsequent steps and operations on the session still work
-            assert (await session.fetch(a.url + "/list?page=1")).status == 200
+            # No prohibited destination-server request was transmitted, not even during cleanup
+            assert b.paths() == []
+            # The guarded page pool gives back nothing of the step pages before any ordinary fetch runs
             assert session.get_pool_stats()["total_pages"] == 0
+            # No owned page (step or popup) is left open in the browser context
+            assert set(session.context.pages) <= baseline_pages
+            # An ordinary fetch of a benign endpoint that opens no popup still works, and it keeps
+            # its page in the pool, the way ordinary fetches do
+            assert (await session.fetch(a.url + "/benign")).status == 200
+            assert session.get_pool_stats()["total_pages"] == 1
         assert b.paths() == []
 
     async def test_paginate_blocks_popups(self, clean_origins):
