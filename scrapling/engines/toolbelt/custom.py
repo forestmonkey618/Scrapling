@@ -402,6 +402,40 @@ def _parse_ipv4_address(core: str):
 # while the browser visited only one of them.
 _IDNA_AMBIGUOUS_CHARACTERS = "\u00df\u1e9e\u03c2"
 
+# The non-ASCII code points the WHATWG URL standard splits a host on, and therefore both engines agree
+# on. U+002E is the ordinary ASCII dot and needs no entry; everything whose NFKC normalization contains
+# one of the separating dots but is not itself one of these three splits the host for Python while the
+# browser keeps it inside the label (U+2024, U+FE52, U+2025, U+2026, the "DIGIT n FULL STOP" family
+# U+2488-U+249B, U+1F100, the "SQUARE" forms U+33C2/U+33C7/U+33D8, the presentation forms U+FE12/U+FE19/
+# U+FE30, ...). They are not given another spelling: they are refused, so the two engines can never
+# disagree about where the labels of a name end. This is a refusal list driven by NFKC at runtime, not
+# a hand-maintained mapping of Unicode characters, and it does not claim complete WHATWG/UTS#46 parity.
+_WHATWG_DOMAIN_DOTS = frozenset("\u3002\uff0e\uff61")
+_SEPARATOR_DOTS = ("\u002e", "\u3002", "\uff0e", "\uff61")
+
+
+def _reject_ambiguous_separator(core: str) -> None:
+    """Refuse host code points that Python's IDNA codec splits on but the WHATWG parser does not.
+
+    CPython's IDNA codec applies NFKC before encoding, so any code point whose NFKC form contains one
+    of the four separating dots becomes a label separator for Python. The WHATWG host parser splits
+    only on U+002E, U+3002, U+FF0E and U+FF61, so e.g. U+2024 (ONE DOT LEADER) reads as one label to
+    the browser and as a dot to Python — two spellings of a name would normalize to one origin here
+    while naming different destinations. Such code points are refused, never guessed. Both the HTTP
+    and the browser comparisons go through this check, so the two clients refuse the same hosts.
+
+    :raises ValueError: When a non-ASCII code point NFKC-normalizes to a separating dot.
+    """
+    for char in core:
+        if ord(char) < 0x80 or char in _WHATWG_DOMAIN_DOTS:
+            continue
+        decomposed = unicodedata.normalize("NFKC", char)
+        if any(dot in decomposed for dot in _SEPARATOR_DOTS):
+            raise ValueError(
+                f"ambiguous separator in the hostname: U+{ord(char):04X}; "
+                "it would split the labels for Python's IDNA encoding, not for the browser"
+            )
+
 
 def _normalized_host(host: str, *, idna_hosts: bool = False) -> str:
     """Normalize a hostname for origin comparison, so equal hosts spell the same.
@@ -419,7 +453,9 @@ def _normalized_host(host: str, *, idna_hosts: bool = False) -> str:
         spelling the browser reports must compare equal. The A-label is computed with Python's
         IDNA codec, whose mapping of the characters ß (U+00DF), ẞ (U+1E9E) and ς (U+03C2) does not
         match the browser's WHATWG (UTS#46 non-transitional) mapping; a host that contains one of them
-        is refused, so the two engines can never disagree about the destination. The HTTP sessions
+        is refused, so the two engines can never disagree about the destination. Any code point whose
+        NFKC form contains a label separator the WHATWG parser does not share is refused for the same
+        reason, before any network activity, for both the HTTP and the browser comparisons. The HTTP sessions
         keep the strict as-written comparison: whether two spellings name the same host is decided by
         the strict rule, never guessed.
 
@@ -434,6 +470,7 @@ def _normalized_host(host: str, *, idna_hosts: bool = False) -> str:
             raise ValueError("hostname contains a control character or space")
     if "%" in host:
         raise ValueError("percent-encoded host names are not supported")
+    _reject_ambiguous_separator(host)
     if ":" in host:
         # A bracketed IPv6 address (urlsplit strips the brackets), in any notation Chromium prints
         return str(IPv6Address(host))

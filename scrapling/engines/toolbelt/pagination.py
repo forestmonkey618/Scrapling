@@ -100,7 +100,8 @@ def _target(url: str, *, idna_hosts: bool = False) -> _Target:
     compares equal; a host name with non-ASCII characters is compared exactly as it is written, unless
     ``idna_hosts`` is set, in which case it is compared after IDNA encoding (the browser sessions set
     it, because the browser itself reports the A-label spelling). A host that cannot be normalized with
-    certainty is rejected.
+    certainty is rejected, including a host with a code point that NFKC-normalizes to a label separator the
+    WHATWG parser does not share — such names are refused, never requested.
 
     Two URLs of one origin are the same page when they have the same path (an empty path is ``/``) and the
     same query string. The path and the query are compared as they are written: the order of the query

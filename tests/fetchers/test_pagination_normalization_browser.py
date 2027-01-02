@@ -18,6 +18,7 @@ loopback with ``--host-resolver-rules``.
 
 import socket
 import threading
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -296,6 +297,95 @@ class TestOriginNormalizationUnits:
         assert page.next_page_url() is None
         page._next_page_url_idna_hosts = True  # what the browser traversal sets on the response
         assert page.next_page_url() == "http://bücher.de:8080/list?page=3"
+
+    def test_nfkc_dot_code_points_are_rejected(self):
+        # CPython's IDNA codec applies NFKC before encoding, so any code point whose NFKC form
+        # contains a separating dot splits the host into labels for Python, while the WHATWG host
+        # parser splits only on U+002E, U+3002, U+FF0E and U+FF61. Those extra code points name a
+        # different destination in the browser than in Python, so they are refused, never guessed,
+        # by both comparisons and by the navigation guard.
+        samples = (
+            "\u2024",  # ONE DOT LEADER
+            "\u2025",  # TWO DOT LEADER
+            "\u2026",  # HORIZONTAL ELLIPSIS
+            "\u2488",  # DIGIT ONE FULL STOP
+            "\u2498",  # NUMBER SEVENTEEN FULL STOP
+            "\u248a",  # DIGIT THREE FULL STOP
+            "\U0001F100",  # DIGIT ZERO FULL STOP (astral plane)
+            "\u33c2",  # SQUARE AM
+            "\u33c7",  # SQUARE CO
+            "\u33d8",  # SQUARE PM
+            "\ufe12",  # PRESENTATION FORM FOR VERTICAL IDEOGRAPHIC FULL STOP
+            "\ufe19",  # PRESENTATION FORM FOR VERTICAL HORIZONTAL ELLIPSIS
+            "\ufe30",  # PRESENTATION FORM FOR VERTICAL TWO DOT LEADER
+            "\ufe52",  # SMALL FULL STOP
+        )
+        for char in samples:
+            bad = f"http://ex{char}ample.com/list"
+            with pytest.raises(ValueError):
+                _origin_key(bad, idna_hosts=True)
+            with pytest.raises(ValueError):
+                _origin_key(bad)  # the HTTP as-written comparison refuses too
+            with pytest.raises(ValueError):
+                _target(bad, idna_hosts=True)
+            with pytest.raises(ValueError):
+                _target(bad)
+            assert origin_of(bad) is None
+
+    def test_every_nfkc_separator_is_refused(self):
+        # The refusal is a runtime predicate over the code point's NFKC form, not a literal list;
+        # pin that every code point satisfying the predicate is refused, so the class cannot rot.
+        dots = ".\u3002\uff0e\uff61"
+        whatwg = {"\u3002", "\uff0e", "\uff61"}
+        refused = []
+        for i in range(0x80, 0x110000):
+            char = chr(i)
+            if char in whatwg:
+                continue
+            if any(dot in unicodedata.normalize("NFKC", char) for dot in dots):
+                refused.append(char)
+        assert len(refused) >= 20  # 31 on current Python; the class is non-trivial
+        for char in refused:
+            with pytest.raises(ValueError):
+                _origin_key(f"http://ex{char}ample.com/list", idna_hosts=True)
+            with pytest.raises(ValueError):
+                _origin_key(f"http://ex{char}ample.com/list")
+            with pytest.raises(ValueError):
+                _target(f"http://ex{char}ample.com/list", idna_hosts=True)
+            assert origin_of(f"http://ex{char}ample.com/list") is None
+
+    def test_canonical_unicode_dots_split_consistently(self):
+        # U+3002, U+FF0E and U+FF61 are domain dots in the WHATWG parser as well, so both engines
+        # agree where the labels end; they are accepted and normalize the same way.
+        for dot in ("\u3002", "\uff0e", "\uff61"):
+            url = f"http://ex{dot}ample.com/list"
+            # Both engines split the name at the domain dot, so the labels are ex + ample.com
+            assert origin_of(url) == ("http", "ex.ample.com", 80)
+            assert _origin_key(url, idna_hosts=True) == ("http", "ex.ample.com", 80)
+            assert _target(url, idna_hosts=True).origin == ("http", "ex.ample.com", 80)
+            # The HTTP as-written comparison keeps the written spelling as the host name
+            assert _origin_key(url)[1] == f"ex{dot}ample.com"
+
+    def test_nfc_and_nfd_spellings_share_an_origin(self):
+        # NFC and NFD spellings of the same name identify one host in the browser comparison.
+        assert _origin_key("http://bu\u0308cher.de/list", idna_hosts=True) == _origin_key(
+            "http://bücher.de/list", idna_hosts=True
+        )
+
+    def test_next_page_url_refuses_a_separator_like_link(self):
+        from scrapling.engines.toolbelt.custom import Response
+
+        page = Response(
+            url="http://xn--bcher-kva.de:8080/list?page=2",
+            content="<html><body><a href='http://ex\u2024ample.de:8080/list?page=3'>Next</a></body></html>",
+            status=200,
+            reason="OK",
+            cookies={},
+            headers={},
+            request_headers={},
+        )
+        page._next_page_url_idna_hosts = True
+        assert page.next_page_url() is None
 
     def test_next_page_url_rejects_a_cross_origin_link(self):
         from scrapling.engines.toolbelt.custom import Response
