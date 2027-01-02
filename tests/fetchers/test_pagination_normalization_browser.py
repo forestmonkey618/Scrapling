@@ -209,6 +209,21 @@ class TestOriginNormalizationUnits:
         assert _origin_key(a) != _origin_key(b)
         assert _target(a).origin != _target(b).origin
 
+    def test_browser_idna_rejects_the_deviation_characters(self):
+        # Python's IDNA codec maps ß -> ss and ς -> σ; the browser's WHATWG (UTS#46 non-transitional)
+        # conversion keeps them, so 'straße.de' and 'strasse.de' would compare equal to the traversal
+        # while being different destinations in the browser. The browser comparison refuses them, so
+        # no page linked with those spellings is ever taken for one of them.
+        for bad in ("http://straße.de/", "http://ẞtraße.de/", "http://οδός.gr/"):
+            with pytest.raises(ValueError):
+                _origin_key(bad, idna_hosts=True)
+            with pytest.raises(ValueError):
+                _target(bad, idna_hosts=True)
+            assert origin_of(bad) is None
+            # The HTTP comparison keeps the documented as-written rule: distinct spellings never
+            # collapse, so it cannot confuse two destinations either.
+            assert _origin_key(bad) is not None
+
     @pytest.mark.parametrize(
         "a,b",
         [
@@ -233,10 +248,14 @@ class TestOriginNormalizationUnits:
             "http://256.1.1.1/",  # an octet above 255
             "http://1.2.3.256/",  # final part out of range
             "http://4294967296/",  # above the 32-bit integer form
+            "http://1_0.0.0.1/",  # underscores are not digit separators in an IPv4 address
             "http://%65xample.com/",  # percent-encoded host
             "http://user:pass@example.com/",  # credentials
             "http://example.com:65536/",  # port out of range
             "http://[192.168.0.1]/",  # not an IPv6 address
+            "http://[1.2.3.4]:8080/list",  # a bracketed IPv4 address, even with a port
+            "http://[example.com]/",  # a name in brackets is never an IP literal
+            "http://[0x7f.0.0.1]/",  # a bracketed IPv4 address in the hexadecimal notation
             "http://[::1/",  # unterminated bracket
             "ftp://example.com/list",  # not http(s)
             "http:///list",  # empty authority

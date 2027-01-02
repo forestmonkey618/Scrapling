@@ -267,6 +267,29 @@ class TestSyncStealthPagination:
         assert b.paths() == []
         assert pages.stop_reason in ("cross_origin", "redirect")
 
+
+    def test_paginate_blocks_popups_across_pages(self, clean_origins):
+        # Late-popup regression: a popup opened on a later page may only be reported to the cleanup
+        # by the close calls themselves; every popup stays blocked and the traversal keeps going.
+        a, b = clean_origins
+        for n in (1, 2, 3):
+            following = f"<a href='/list?page={n + 1}'>Next</a>" if n < 3 else ""
+            a.serve(
+                f"/list?page={n}",
+                f"<html><body><h1>P{n}</h1>{following}"
+                f"<script>window.open('{b.url}/popup{n}', '_blank')</script></body></html>",
+            )
+            b.serve(f"/popup{n}", f"<html><body><h1>Popup {n}</h1></body></html>")
+        with StealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = list(pages)
+            assert [response.status for response in responses] == [200, 200, 200]
+            assert pages.stop_reason == "no_next_page"
+            # Subsequent steps and operations on the session still work
+            assert session.fetch(a.url + "/list?page=1").status == 200
+            assert session.get_pool_stats()["total_pages"] == 0
+        assert b.paths() == []
+
     def test_paginate_blocks_popups(self, clean_origins):
         a, b = clean_origins
         a.serve(
@@ -395,6 +418,29 @@ class TestAsyncStealthPagination:
             [response async for response in pages]
         assert b.paths() == []
         assert pages.stop_reason in ("cross_origin", "redirect")
+
+
+    async def test_paginate_blocks_popups_across_pages(self, clean_origins):
+        # Late-popup regression: a popup opened on a later page may only be reported to the cleanup
+        # by the close calls themselves; every popup stays blocked and the traversal keeps going.
+        a, b = clean_origins
+        for n in (1, 2, 3):
+            following = f"<a href='/list?page={n + 1}'>Next</a>" if n < 3 else ""
+            a.serve(
+                f"/list?page={n}",
+                f"<html><body><h1>P{n}</h1>{following}"
+                f"<script>window.open('{b.url}/popup{n}', '_blank')</script></body></html>",
+            )
+            b.serve(f"/popup{n}", f"<html><body><h1>Popup {n}</h1></body></html>")
+        async with AsyncStealthySession(**_session_kwargs()) as session:
+            pages = session.paginate(a.url + "/list?page=1", page_limit=5, page_delay=0, wait=500)
+            responses = [response async for response in pages]
+            assert [response.status for response in responses] == [200, 200, 200]
+            assert pages.stop_reason == "no_next_page"
+            # Subsequent steps and operations on the session still work
+            assert (await session.fetch(a.url + "/list?page=1")).status == 200
+            assert session.get_pool_stats()["total_pages"] == 0
+        assert b.paths() == []
 
     async def test_paginate_blocks_popups(self, clean_origins):
         a, b = clean_origins

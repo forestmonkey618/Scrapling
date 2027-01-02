@@ -338,19 +338,27 @@ def _extract_page_number(url: str) -> Optional[int]:
 def _ipv4_number(label: str) -> int:
     """Parse one label of an IPv4 address the way the URL standard does (decimal, ``0x`` hex or leading-zero octal).
 
+    Only ASCII digits are read, like the URL standard requires: Python's ``int()`` would also convert
+    non-ASCII digits (fullwidth, Arabic-Indic, ...) and treats underscores as digit separators, which would
+    make the same host name a different destination in the browser than in the traversal.
+
     :raises ValueError: If the label is not a valid number in its detected base, or is negative.
     """
     if not label:
         raise ValueError("empty IPv4 label")
+    if not label.isascii():
+        # The URL standard reads only ASCII; int() would happily convert e.g. U+FF10 or U+0661 to a digit
+        raise ValueError("an IPv4 label is not ASCII")
     radix = 10
     if len(label) > 2 and label[:2].lower() == "0x":
         radix, label = 16, label[2:]
     elif len(label) > 1 and label[0] == "0":
         radix, label = 8, label[1:]
-    try:
-        number = int(label, radix)
-    except ValueError:
-        raise ValueError("IPv4 label is not a valid number") from None
+    digits = "0123456789abcdefABCDEF" if radix == 16 else ("01234567" if radix == 8 else "0123456789")
+    if not label or any(char not in digits for char in label):
+        # int() would accept underscores as digit separators ("1_0" == 10); the URL standard does not
+        raise ValueError("IPv4 label is not a valid number")
+    number = int(label, radix)
     if number < 0:
         raise ValueError("IPv4 label is negative")
     return number
@@ -388,6 +396,13 @@ def _parse_ipv4_address(core: str):
     return str(IPv4Address(value))
 
 
+# Characters whose IDNA mapping differs between CPython's IDNA 2003 codec (which maps them: ß -> ss,
+# ẞ -> ss, ς -> σ) and the browser's WHATWG / UTS#46 non-transitional conversion (which keeps them as
+# they are). If they were accepted, two distinct destinations would compare equal to the traversal
+# while the browser visited only one of them.
+_IDNA_AMBIGUOUS_CHARACTERS = "\u00df\u1e9e\u03c2"
+
+
 def _normalized_host(host: str, *, idna_hosts: bool = False) -> str:
     """Normalize a hostname for origin comparison, so equal hosts spell the same.
 
@@ -401,9 +416,12 @@ def _normalized_host(host: str, *, idna_hosts: bool = False) -> str:
         IDNA-encoded to its A-label form (``bücher.de`` becomes ``xn--bcher-kva.de``), after NFC
         normalization. ``idna_hosts`` is used by the browser sessions, where the engine itself
         reports the IDNA spelling of the destination, so the spelling the user wrote and the
-        spelling the browser reports must compare equal. The HTTP sessions keep the strict
-        as-written comparison: whether two spellings name the same host is decided by the strict
-        rule, never guessed.
+        spelling the browser reports must compare equal. The A-label is computed with Python's
+        IDNA codec, whose mapping of the characters ß (U+00DF), ẞ (U+1E9E) and ς (U+03C2) does not
+        match the browser's WHATWG (UTS#46 non-transitional) mapping; a host that contains one of them
+        is refused, so the two engines can never disagree about the destination. The HTTP sessions
+        keep the strict as-written comparison: whether two spellings name the same host is decided by
+        the strict rule, never guessed.
 
     :raises ValueError: When the host cannot be normalized with certainty (a malformed IPv6 address, an
         ambiguous IPv4-like host, or a percent sign or control character in the name).
@@ -430,6 +448,11 @@ def _normalized_host(host: str, *, idna_hosts: bool = False) -> str:
         # IDNA never changes an ASCII name; lowercasing is all there is to do with it
         name = core.lower()
     elif idna_hosts:
+        if any(char in _IDNA_AMBIGUOUS_CHARACTERS for char in core):
+            raise ValueError(
+                "a host with ß (U+00DF), ẞ (U+1E9E) or ς (U+03C2) is not supported in the browser comparison: "
+                "Python's IDNA codec and the browser's WHATWG mapping disagree about the destination"
+            )
         name = unicodedata.normalize("NFC", core).encode("idna").decode("ascii").lower()
     else:
         name = core  # exactly as it is written: no other non-ASCII spelling is the same host
@@ -459,7 +482,12 @@ def _netloc_spelling(url: str) -> tuple[str, str, Optional[int]]:
     decided by the normalization rules instead. The explicit port is ``None`` when it is absent or
     empty (an empty port means the scheme's default port).
 
-    :raises ValueError: If the port is out of range or not a number.
+    Older patch releases of Python do not validate the content of a bracketed host in ``urlsplit()``,
+    so the brackets are checked here as well: they wrap an IPv6 address and nothing else, the way
+    RFC 3986 and the WHATWG URL standard require, so a bracketed IPv4 address or a name in brackets
+    is rejected before it can reach the normalization rules.
+
+    :raises ValueError: If the brackets do not wrap an IPv6 address, if the port is out of range or not a number.
     """
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
@@ -470,6 +498,12 @@ def _netloc_spelling(url: str) -> tuple[str, str, Optional[int]]:
         if end == -1:
             raise ValueError("unterminated bracketed IPv6 address")
         host = authority[1:end]
+        try:
+            # Check it here instead of relying on ``urlsplit()``, which only recent patch releases of
+            # Python do for a bracketed host: IPv4 addresses and names are never valid in brackets.
+            IPv6Address(host)
+        except ValueError:
+            raise ValueError("the bracketed host is not an IPv6 address") from None
         rest = authority[end + 1 :]
         if not rest:
             port: Optional[int] = None
