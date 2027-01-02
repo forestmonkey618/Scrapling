@@ -31,6 +31,8 @@ The following table compares them and can be quickly used for guidance.
 | Browser API used   | ❌                                                 | Playwright                                                                                 |
 | Setup Complexity   | Simple                                            | Simple                                                                                     |
 
+Both `FetcherSession` and `StealthySession` can walk the pages of a listing for you with `paginate()` — the browser session confines JavaScript navigation to the origin of the listing as well. See [HTTP sessions pagination](static.md#pagination) and [Browser sessions pagination](stealthy.md#pagination).
+
 In the following pages, we will talk about each one in detail.
 
 ## Parser configuration in all fetchers

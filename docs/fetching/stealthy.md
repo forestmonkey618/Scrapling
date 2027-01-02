@@ -225,6 +225,52 @@ The file does not contain `sessionStorage`, open tabs or browser settings. Savin
 - **Memory efficiency**: Better resource usage compared to launching new browsers with each fetch.
 
 
+### Pagination
+
+A browser session can go through the pages of a listing with the same `paginate()` the HTTP sessions have. Because a page in a browser can navigate on its own, every step runs through a navigation guard that decides, before a request is transmitted, whether the browser may send it at all.
+
+```python
+from scrapling.fetchers import StealthySession
+
+with StealthySession(headless=True, additional_args={'service_workers': 'block'}) as session:
+    pages = session.paginate('https://example.com/products', page_limit=5)
+    for page in pages:
+        print(page.url, len(page.css('.product')))
+
+    print(pages.stop_reason)  # Why it stopped: 'no_next_page', 'page_limit', ...
+```
+
+With `AsyncStealthySession` it's the same call with `async for`.
+
+It takes the same arguments as the HTTP `paginate()` from the [static fetching docs](static.md#pagination): `url`, `page_limit` (default 10), `page_delay` (default 1 second), `next_url` (a function that takes a page and returns the URL of the next page, or `None`), and `detect_duplicate_content` (default `True`). The supported fetch options are `load_dom`, `pierce_shadow`, `wait`, `network_idle`, `timeout`, `disable_resources`, `wait_selector`, `wait_selector_state`, `selector_config` and `blocked_domains`; anything else raises `TypeError` before any request.
+
+Two settings are required:
+
+- `additional_args={'service_workers': 'block'}` on the session. A service worker could answer the requests of the listing itself, out of sight of the guard, so `paginate()` refuses to run with the effective value being anything else and raises a `ValueError` that says so. Other `additional_args` keys are limited to a safe set (`color_scheme`, `viewport`, `locale` and friends), and custom headers are not accepted while paginating.
+- A locally launched browser. `cdp_url`, `proxy_rotator`, `solve_cloudflare`, `page_setup`, `page_action`, `init_script`, `executable_path`, `extra_flags` and a session `proxy` are rejected, because the guard cannot vouch for what it does not control.
+
+What the guard confines, and what it does not:
+
+- **The step URL only, for the main frame.** The main-frame document navigation of a step may request only the URL the traversal asked for. A redirect (of any status), a script-initiated navigation (`location.href = ...`, `location.replace()`) or a meta refresh to anywhere is blocked before the request is transmitted: a cross-origin target ends the traversal with `stop_reason == 'cross_origin'`, a same-origin one with `'redirect'`. This is stronger than the static sessions' redirect handling — a redirect target is never even received as a response; it is stopped inside the browser's network service.
+- **Popups and new tabs are blocked the same way.** A document that the page would open in a new context target never reaches the network, and the window is closed when the step ends. A popup is never a pagination destination.
+- **Subframes and subresources are allowed.** Images, stylesheets, fonts, scripts, `XHR`/`fetch` and subframes may load, including from other origins; cookies follow the browser's usual domain rules. The guard confines main-frame navigations; it is not a firewall and not network isolation. It makes no claim about WebRTC, DNS, or any traffic outside the guarded page, and it does not hide the browser from the network.
+- **Same-document URL changes** (`history.pushState()` and friends) send no request and are not interfered with.
+
+The differences from the HTTP sessions, on purpose:
+
+- **Sessions only.** The fetcher classes don't have it, and neither does `FetcherSession`'s counterpart here.
+- **A reused context, disposable pages.** Steps run in the session's browser context, so cookies shared through it survive between steps and a listing behind a login keeps working. The page of every step, and anything it opened, is closed when the step ends and is never handed back to the tab pool. Tab-local state, like `sessionStorage` and page variables, is lost between pages.
+- **Custom headers are not accepted while paginating.** `extra_headers` of the session, `extra_headers` of a call, `google_search` and header-carrying `additional_args` keys (such as `extra_http_headers`) raise before any request. The guard does not strip headers — it refuses to run.
+- **One attempt, no fixed referer.** A guarded step is sent with a single attempt and never retried, whatever the session's `retries` is, and no Google referer is sent while paginating. Ordinary `session.fetch()` behavior is unchanged.
+- **No concurrency during a step.** While a guarded step is running, the session refuses anything else: `fetch()`, `close_pages()`, `close()`, `save_state()`, `load_state()` and starting another traversal all raise `RuntimeError` until the step finishes. The reverse holds as well: these operations register with the session for their full lifetime, and a guarded step cannot start while one of them is in flight. With `AsyncStealthySession`, cancelling the task does not release the session until the step's cleanup has finished; however many cancellations arrive, the cleanup is still awaited to completion. Requests outside of a traversal are unaffected and still run concurrently.
+- **Fail closed.** If the guard cannot install, cannot classify, or cannot clean up, the navigation is stopped rather than sent, or the session is marked unusable. A page that is open in the context and belongs to nobody (not the pool, not the step) stops the traversal before anything is requested. A session that refuses cleanup is unusable: `fetch()` and `paginate()` — including advancing a paginator that was created before the failure — raise `RuntimeError`, and no new navigation, guard, page or request is started. Shutdown stays available: `close()` and `close_pages()` still work as usual, so the failed session can be closed and discarded — it should be closed rather than reused. State export and import (`save_state()`, `load_state()`) are not guaranteed safe after a cleanup failure: they may read or write the storage state of a context whose cleanup is incomplete. Do not rely on them on a failed session; discard it instead.
+- **A blocked navigation is terminal**, not a retry loop. The `stop_reason` values are the same as the HTTP sessions' (see the [static fetching docs](static.md#why-it-stopped)); a navigation blocked by the guard ends the traversal too, reporting as `'cross_origin'` or `'redirect'`, and the blocked URL never appears on the network. `last_response` holds the last real response that was constructed and recorded by the traversal; a blocked navigation never produces a `Response`. If the navigation is blocked before any response is constructed, `last_response` remains `None`. This is different from the static sessions, where the redirect response itself can end up in `last_response`.
+- **`next_page_url()` only yields same-origin URLs**, as documented for the HTTP sessions. A cross-origin URL returned by your own `next_url` function stops the traversal with `'cross_origin'`, and the URL is never requested. Host names are compared after host-name normalization — compressed IPv6, dotted-quad IPv4 (including the short, octal, hexadecimal and 32-bit integer notations), ASCII names are lowercased, bracketed IPv4 addresses and names in brackets are refused, a code point whose NFKC form contains a label separator the WHATWG parser does not share (for example U+2024 ONE DOT LEADER) is refused as well, and non-ASCII names are compared the way the browser reports them, after IDNA encoding — so a start URL or next-page URL spelled in any of these notations is treated as the same origin the browser reports. A name that contains ß (U+00DF), ẞ (U+1E9E) or ς (U+03C2) is refused too: the Python IDNA codec and the browser's WHATWG mapping disagree about the destination, so it is never requested rather than guessed. (The HTTP sessions compare non-ASCII host names exactly as they are written.) A host that cannot be normalized with certainty is refused before any request; genuinely different schemes, hosts and ports are still cross-origin.
+
+!!! note
+
+    Leaving the loop early with `break` doesn't request anything else, and the session stays usable after the traversal, however it ended. One step runs at a time, and asking the same iterator for another page while one is in flight raises a `RuntimeError` — the traversal and the browser talk to each other over one connection.
+
 ## Examples
 It's easier to understand with examples, so let's take a look.
 

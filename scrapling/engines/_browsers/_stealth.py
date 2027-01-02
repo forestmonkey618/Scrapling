@@ -1,7 +1,8 @@
+import sys
 from random import randint
 from re import compile as re_compile
 from time import monotonic, sleep as time_sleep
-from asyncio import sleep as asyncio_sleep
+from asyncio import sleep as asyncio_sleep, create_task, shield, CancelledError
 
 from patchright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeoutError
 from patchright.async_api import Page as async_Page, Locator as AsyncLocator
@@ -13,8 +14,17 @@ from scrapling.core._types import Any, List, Optional, ProxyType, Unpack
 from scrapling.engines.toolbelt.proxy_rotation import is_proxy_error
 from scrapling.engines.toolbelt.convertor import Response, ResponseFactory
 from scrapling.engines._browsers._types import StealthSession, StealthFetchParams
-from scrapling.engines._browsers._base import SyncSession, AsyncSession, StealthySessionMixin
+from scrapling.engines._browsers._base import SyncSession, AsyncSession, StealthySessionMixin, _add_exception_note
 from scrapling.engines._browsers._validators import validate_fetch as _validate, StealthConfig
+from scrapling.engines._browsers._navigation_guard import (
+    SyncNavigationGuard,
+    AsyncNavigationGuard,
+    PAGINATION_FAILED_MESSAGE,
+    GuardStepAborted,
+    mark_session_pagination_failed,
+    prepare_pagination,
+)
+from scrapling.engines.toolbelt.pagination import Paginator, AsyncPaginator, NextUrl, _BlockedNavigation
 
 __CF_PATTERN__ = re_compile(r"^https?://challenges\.cloudflare\.com/cdn-cgi/challenge-platform/.*")
 __CF_MAX_SOLVE_ATTEMPTS__ = 3
@@ -251,7 +261,172 @@ class StealthySession(SyncSession, StealthySessionMixin):
         :param proxy: Static proxy to override rotator and session proxy. A new browser context will be created and used with it.
         :return: A `Response` object.
         """
+        if self._pagination_failed:
+            raise RuntimeError(PAGINATION_FAILED_MESSAGE)
+        self._pagination_gate.enter_ordinary()
+        try:
+            return self._fetch_impl(url, **kwargs)
+        finally:
+            self._pagination_gate.exit_ordinary()
+
+    def paginate(
+        self,
+        url: str,
+        *,
+        page_limit: int = 10,
+        page_delay: float = 1.0,
+        next_url: Optional[NextUrl] = None,
+        detect_duplicate_content: bool = True,
+        **options: Unpack[StealthFetchParams],
+    ) -> Paginator:
+        """
+        Go through the pages of a listing with this session's browser: load `url`, then the page its
+        next-page link points to, and so on. It mirrors the static sessions' `paginate()`, with a narrower
+        contract because here the pages are real browser documents.
+
+        Nothing is requested before the iteration starts. Each step of the loop requests one page through a
+        guarded browser step, so the pages share the session's cookies and context. The returned `Paginator`
+        is lazy; leaving the loop early requests nothing else; `stop_reason` and `last_response` tell how and
+        where the traversal ended.
+
+        The traversal is bounded and stays on one origin: at most `page_limit` pages are requested; only
+        `http` and `https` URLs on the origin (scheme, host and port) of `url` are requested; a URL with
+        credentials, whitespace, control characters or backslashes is never requested; URLs are not repeated.
+
+        The guard goes further than the traversal:
+
+        - A page may only ever be the `url` the traversal asked for. A redirect, a script-initiated navigation
+          or a meta refresh of the main frame is blocked before it reaches the network. Cross-origin ones end
+          the traversal with `stop_reason == 'cross_origin'`, same-origin ones with `'redirect'`.
+        - Redirects are not followed, whatever the status (301, 302, 303, 307, 308) or the direction; the
+          request to the redirect target is stopped before transmission.
+        - Popups and new tabs of a page are closed at the end of the step and are never a pagination
+          destination. Their document navigations are blocked before transmission.
+        - Subframes and subresources of the page, including cross-origin ones, are allowed. Configured custom
+          headers are not supported at all in this method, so there are none to leak; cookies follow the
+          browser's usual domain rules.
+        - Each step owns its page; the page is closed and retired from the pool when the step ends, whatever
+          the outcome. The context (and its cookies) is kept for the next page; tab-local state, such as
+          `sessionStorage`, is not.
+
+        One step runs at a time and exclusively: while a guarded step is running, ordinary operations on the
+        session (`fetch()`, `close_pages()`, `close()`, `save_state()`, `load_state()`) raise a `RuntimeError`,
+        and a guarded step cannot start while an ordinary operation is in flight. Between steps, ordinary
+        operations work as usual.
+
+        Configuration requirements and restrictions, all checked before the first request:
+
+        - A locally launched browser is required; `cdp_url` is not supported.
+        - `service_workers` must be `"block"` on the browser context, for example with
+          `additional_args={'service_workers': 'block'}`. `paginate()` never changes the context configuration.
+        - `proxy_rotator` and a per-page `proxy` are not supported; a single constructor-level static `proxy` is.
+        - `page_setup`, `page_action`, `solve_cloudflare`, `init_script`, `executable_path`, `extra_flags` and
+          custom headers (`extra_headers` of the session; `extra_headers` of a call) are not supported.
+        - `additional_args` is limited to display and locale keys; `service_workers` must be `"block"`;
+          `extra_http_headers` and `proxy` are not supported.
+        - An existing `user_data_dir` (a profile that is not empty) is not supported, because it may contain
+          extensions and other unverified state.
+        - `adaptive_domain` of `selector_config` is not supported.
+
+        Unsupported configuration raises before any network activity. The requests of a guarded step are sent
+        with one attempt (no retries) and no fixed Google referer; ordinary `session.fetch()` behavior is
+        unchanged. Intentional navigation blocks are terminal: they end the traversal, they are not retried,
+        and they do not produce a page. `last_response` is then the previous real response, or `None` if there
+        was none; a blocked navigation never produces a `Response`.
+
+        The supported fetch options are: `load_dom`, `pierce_shadow`, `wait`, `network_idle`, `timeout`,
+        `disable_resources`, `wait_selector`, `wait_selector_state`, `selector_config` and `blocked_domains`.
+        Note that `blocked_domains` blocks requests to those domains everywhere; blocking the listing itself
+        fails the step.
+
+        :param url: The URL of the first page.
+        :param page_limit: The highest number of pages to request, a positive integer.
+        :param page_delay: The least number of seconds between receiving a page and requesting the next one.
+        :param next_url: A function that takes a page and returns the URL of the next page, absolute or
+            relative to that page, or `None` when there is no next page. Without it, `next_page_url()` of the page decides.
+            The function must be a regular function, not a coroutine function.
+        :param detect_duplicate_content: End the traversal when a page has exactly the content of an earlier page.
+        :param options: The supported fetch options listed above.
+        :return: A `Paginator`, a lazy iterator of `Response` objects.
+        :raises TypeError: If an option is not supported or an argument has the wrong type.
+        :raises ValueError: If `url`, `page_limit`, `page_delay` or the session configuration cannot be used.
+        """
+        if self._pagination_failed:
+            raise RuntimeError(PAGINATION_FAILED_MESSAGE)
+        merged = prepare_pagination(self, options)
+        gate = self._pagination_gate
+
+        def step_fetch(step_url, **step_options):
+            gate.acquire_exclusive()
+            # The session may have failed in another traversal since this paginator was created;
+            # check again before touching anything, and hand the gate registration straight back
+            if self._pagination_failed:
+                gate.release_exclusive()
+                raise RuntimeError(PAGINATION_FAILED_MESSAGE)
+            guard = SyncNavigationGuard(self, step_url)
+            try:
+                guard.install_context_hooks()
+                try:
+                    response = self._fetch_impl(step_url, page_setup=guard.install_on_page, **step_options)
+                except Exception:
+                    if guard.failure is not None:
+                        raise RuntimeError(f"the guarded pagination step failed: {guard.failure}") from guard.failure
+                    terminal_block = guard.terminal_block()
+                    if terminal_block is not None:
+                        reason, target, _ = terminal_block
+                        raise _BlockedNavigation(
+                            reason, f"navigation to {target} blocked before transmission"
+                        ) from None
+                    raise
+                if guard.failure is not None:
+                    raise RuntimeError(f"the guarded pagination step failed: {guard.failure}")
+                terminal_block = guard.terminal_block()
+                if terminal_block is not None:
+                    reason, target, _ = terminal_block
+                    raise _BlockedNavigation(reason, f"navigation to {target} blocked before transmission")
+                guard.log_secondary_blocks()
+                return response
+            finally:
+                in_flight = sys.exc_info()[1]
+                try:
+                    guard.cleanup()
+                except BaseException as cleanup_error:
+                    mark_session_pagination_failed(self, cleanup_error)
+                    if in_flight is not None:
+                        _add_exception_note(in_flight, f"Pagination cleanup also failed: {cleanup_error!r}")
+                    else:
+                        raise
+                else:
+                    if in_flight is None:
+                        # A main-frame navigation blocked during the step's final moments still ends it
+                        terminal_block = guard.terminal_block()
+                        if terminal_block is not None:
+                            reason, target, _ = terminal_block
+                            raise _BlockedNavigation(reason, f"navigation to {target} blocked before transmission")
+                finally:
+                    gate.release_exclusive()
+
+        return Paginator(
+            step_fetch,
+            url,
+            page_limit=page_limit,
+            page_delay=page_delay,
+            next_url=next_url,
+            detect_duplicate_content=detect_duplicate_content,
+            first_options=merged,
+            next_options=merged,
+            idna_hosts=True,
+        )
+
+    def _fetch_impl(self, url: str, retries: Optional[int] = None, **kwargs: Unpack[StealthFetchParams]) -> Response:
+        """The request itself. ``fetch()`` adds the session's exclusivity gate; paginated steps call this directly.
+
+        ``retries`` is an internal per-call override used by guarded pagination steps to pin a single attempt;
+        ordinary fetches leave it unset and use the session's configured number of attempts.
+        """
         static_proxy = kwargs.pop("proxy", None)
+        # paginate() pins the step to a single attempt; ordinary fetches use the session's retries
+        attempts = int(retries) if retries is not None else self._config.retries
 
         params = _validate(kwargs, self, StealthConfig)
         if not self._is_alive:  # pragma: no cover
@@ -262,7 +437,7 @@ class StealthySession(SyncSession, StealthySessionMixin):
             "https://www.google.com/" if (params.google_search and "referer" not in request_headers_keys) else None
         )
 
-        for attempt in range(self._config.retries):
+        for attempt in range(attempts):
             proxy: Optional[ProxyType] = None
             if self._config.proxy_rotator and static_proxy is None:
                 proxy = self._config.proxy_rotator.get_proxy()
@@ -280,6 +455,9 @@ class StealthySession(SyncSession, StealthySessionMixin):
                     if params.page_setup:
                         try:
                             params.page_setup(page)
+                        except GuardStepAborted:
+                            # The guard refused this step; fail closed without navigating
+                            raise
                         except Exception as e:  # pragma: no cover
                             log.error(f"Error executing page_setup: {e}")
 
@@ -323,7 +501,7 @@ class StealthySession(SyncSession, StealthySessionMixin):
 
                     except Exception as e:
                         page_info.mark_error()
-                        if attempt < self._config.retries - 1:
+                        if attempt < attempts - 1:
                             if is_proxy_error(e):
                                 log.warning(
                                     f"Proxy '{proxy}' failed (attempt {attempt + 1}) | Retrying in {self._config.retry_delay}s..."
@@ -334,7 +512,7 @@ class StealthySession(SyncSession, StealthySessionMixin):
                                 )
                             time_sleep(self._config.retry_delay)
                         else:
-                            log.error(f"Failed after {self._config.retries} attempts: {e}")
+                            log.error(f"Failed after {attempts} attempts: {e}")
                             raise
                 finally:
                     page.remove_listener("response", handler)
@@ -573,7 +751,196 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
         :param proxy: Static proxy to override rotator and session proxy. A new browser context will be created and used with it.
         :return: A `Response` object.
         """
+        if self._pagination_failed:
+            raise RuntimeError(PAGINATION_FAILED_MESSAGE)
+        self._pagination_gate.enter_ordinary()
+        try:
+            return await self._fetch_impl(url, **kwargs)
+        finally:
+            self._pagination_gate.exit_ordinary()
+
+    def paginate(
+        self,
+        url: str,
+        *,
+        page_limit: int = 10,
+        page_delay: float = 1.0,
+        next_url: Optional[NextUrl] = None,
+        detect_duplicate_content: bool = True,
+        **options: Unpack[StealthFetchParams],
+    ) -> AsyncPaginator:
+        """
+        Go through the pages of a listing with this session's browser: load `url`, then the page its
+        next-page link points to, and so on. It mirrors the static sessions' `paginate()`, with a narrower
+        contract because here the pages are real browser documents. It is a regular method; the returned
+        `AsyncPaginator` is used with `async for`.
+
+        Nothing is requested before the iteration starts. Each step of the loop requests one page through a
+        guarded browser step, so the pages share the session's cookies and context. The returned `AsyncPaginator`
+        is lazy; leaving the loop early or cancelling the task requests nothing else; `stop_reason` and
+        `last_response` tell how and where the traversal ended.
+
+        The traversal is bounded and stays on one origin: at most `page_limit` pages are requested; only
+        `http` and `https` URLs on the origin (scheme, host and port) of `url` are requested; a URL with
+        credentials, whitespace, control characters or backslashes is never requested; URLs are not repeated.
+
+        The guard goes further than the traversal:
+
+        - A page may only ever be the `url` the traversal asked for. A redirect, a script-initiated navigation
+          or a meta refresh of the main frame is blocked before it reaches the network. Cross-origin ones end
+          the traversal with `stop_reason == 'cross_origin'`, same-origin ones with `'redirect'`.
+        - Redirects are not followed, whatever the status (301, 302, 303, 307, 308) or the direction; the
+          request to the redirect target is stopped before transmission.
+        - Popups and new tabs of a page are closed at the end of the step and are never a pagination
+          destination. Their document navigations are blocked before transmission.
+        - Subframes and subresources of the page, including cross-origin ones, are allowed. Configured custom
+          headers are not supported at all in this method, so there are none to leak; cookies follow the
+          browser's usual domain rules.
+        - Each step owns its page; the page is closed and retired from the pool when the step ends, whatever
+          the outcome. The context (and its cookies) is kept for the next page; tab-local state, such as
+          `sessionStorage`, is not.
+
+        One step runs at a time and exclusively: while a guarded step is running, ordinary operations on the
+        session (`fetch()`, `close_pages()`, `close()`, `save_state()`, `load_state()`) raise a `RuntimeError`,
+        and a guarded step cannot start while an ordinary operation is in flight. Between steps, ordinary
+        operations work as usual. Cancelling the task while a step is running does not release the session
+        until the step's cleanup has finished; the cleanup is awaited however many cancellations arrive.
+
+        Configuration requirements and restrictions, all checked before the first request:
+
+        - A locally launched browser is required; `cdp_url` is not supported.
+        - `service_workers` must be `"block"` on the browser context, for example with
+          `additional_args={'service_workers': 'block'}`. `paginate()` never changes the context configuration.
+        - `proxy_rotator` and a per-page `proxy` are not supported; a single constructor-level static `proxy` is.
+        - `page_setup`, `page_action`, `solve_cloudflare`, `init_script`, `executable_path`, `extra_flags` and
+          custom headers (`extra_headers` of the session; `extra_headers` of a call) are not supported.
+        - `additional_args` is limited to display and locale keys; `service_workers` must be `"block"`;
+          `extra_http_headers` and `proxy` are not supported.
+        - An existing `user_data_dir` (a profile that is not empty) is not supported, because it may contain
+          extensions and other unverified state.
+        - `adaptive_domain` of `selector_config` is not supported.
+
+        Unsupported configuration raises before any network activity. The requests of a guarded step are sent
+        with one attempt (no retries) and no fixed Google referer; ordinary `session.fetch()` behavior is
+        unchanged. Intentional navigation blocks are terminal: they end the traversal, they are not retried,
+        and they do not produce a page. `last_response` is then the previous real response, or `None` if there
+        was none; a blocked navigation never produces a `Response`.
+
+        The supported fetch options are: `load_dom`, `pierce_shadow`, `wait`, `network_idle`, `timeout`,
+        `disable_resources`, `wait_selector`, `wait_selector_state`, `selector_config` and `blocked_domains`.
+        Note that `blocked_domains` blocks requests to those domains everywhere; blocking the listing itself
+        fails the step.
+
+        :param url: The URL of the first page.
+        :param page_limit: The highest number of pages to request, a positive integer.
+        :param page_delay: The least number of seconds between receiving a page and requesting the next one.
+        :param next_url: A function that takes a page and returns the URL of the next page, absolute or
+            relative to that page, or `None` when there is no next page. Without it, `next_page_url()` of the page decides.
+            The function must be a regular function, not a coroutine function.
+        :param detect_duplicate_content: End the traversal when a page has exactly the content of an earlier page.
+        :param options: The supported fetch options listed above.
+        :return: An `AsyncPaginator`, a lazy asynchronous iterator of `Response` objects.
+        :raises TypeError: If an option is not supported or an argument has the wrong type.
+        :raises ValueError: If `url`, `page_limit`, `page_delay` or the session configuration cannot be used.
+        """
+        if self._pagination_failed:
+            raise RuntimeError(PAGINATION_FAILED_MESSAGE)
+        merged = prepare_pagination(self, options)
+        gate = self._pagination_gate
+
+        async def step_fetch(step_url, **step_options):
+            gate.acquire_exclusive()
+            # The session may have failed in another traversal since this paginator was created;
+            # check again before touching anything, and hand the gate registration straight back
+            if self._pagination_failed:
+                gate.release_exclusive()
+                raise RuntimeError(PAGINATION_FAILED_MESSAGE)
+            guard = AsyncNavigationGuard(self, step_url)
+            try:
+                await guard.install_context_hooks()
+                try:
+                    response = await self._fetch_impl(step_url, page_setup=guard.install_on_page, **step_options)
+                except Exception:
+                    if guard.failure is not None:
+                        raise RuntimeError(f"the guarded pagination step failed: {guard.failure}") from guard.failure
+                    terminal_block = guard.terminal_block()
+                    if terminal_block is not None:
+                        reason, target, _ = terminal_block
+                        raise _BlockedNavigation(
+                            reason, f"navigation to {target} blocked before transmission"
+                        ) from None
+                    raise
+                if guard.failure is not None:
+                    raise RuntimeError(f"the guarded pagination step failed: {guard.failure}")
+                terminal_block = guard.terminal_block()
+                if terminal_block is not None:
+                    reason, target, _ = terminal_block
+                    raise _BlockedNavigation(reason, f"navigation to {target} blocked before transmission")
+                guard.log_secondary_blocks()
+                return response
+            finally:
+                in_flight = sys.exc_info()[1]
+                cleanup_task = create_task(guard.cleanup())
+                cancelled = False
+                cleanup_error: Optional[BaseException] = None
+                try:
+                    while not cleanup_task.done():
+                        try:
+                            await shield(cleanup_task)
+                        except CancelledError:
+                            cancelled = True
+                        except BaseException as error:
+                            cleanup_error = error
+                            break
+                finally:
+                    gate.release_exclusive()
+                if cleanup_error is None:
+                    try:
+                        cleanup_error = cleanup_task.exception()
+                    except BaseException as error:
+                        cleanup_error = error
+                if cleanup_error is not None:
+                    mark_session_pagination_failed(self, cleanup_error)
+                    if in_flight is not None:
+                        _add_exception_note(in_flight, f"Pagination cleanup also failed: {cleanup_error!r}")
+                    elif cancelled:
+                        replacement = CancelledError()
+                        _add_exception_note(replacement, f"Pagination cleanup also failed: {cleanup_error!r}")
+                        raise replacement
+                    else:
+                        raise cleanup_error
+                if cancelled and in_flight is None:
+                    raise CancelledError()
+                if in_flight is None and cleanup_error is None:
+                    # A main-frame navigation blocked during the step's final moments still ends it
+                    terminal_block = guard.terminal_block()
+                    if terminal_block is not None:
+                        reason, target, _ = terminal_block
+                        raise _BlockedNavigation(reason, f"navigation to {target} blocked before transmission")
+
+        return AsyncPaginator(
+            step_fetch,
+            url,
+            page_limit=page_limit,
+            page_delay=page_delay,
+            next_url=next_url,
+            detect_duplicate_content=detect_duplicate_content,
+            first_options=merged,
+            next_options=merged,
+            idna_hosts=True,
+        )
+
+    async def _fetch_impl(
+        self, url: str, retries: Optional[int] = None, **kwargs: Unpack[StealthFetchParams]
+    ) -> Response:
+        """The request itself. ``fetch()`` adds the session's exclusivity gate; paginated steps call this directly.
+
+        ``retries`` is an internal per-call override used by guarded pagination steps to pin a single attempt;
+        ordinary fetches leave it unset and use the session's configured number of attempts.
+        """
         static_proxy = kwargs.pop("proxy", None)
+        # paginate() pins the step to a single attempt; ordinary fetches use the session's retries
+        attempts = int(retries) if retries is not None else self._config.retries
 
         params = _validate(kwargs, self, StealthConfig)
 
@@ -585,7 +952,7 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
             "https://www.google.com/" if (params.google_search and "referer" not in request_headers_keys) else None
         )
 
-        for attempt in range(self._config.retries):
+        for attempt in range(attempts):
             proxy: Optional[ProxyType] = None
             if self._config.proxy_rotator and static_proxy is None:
                 proxy = self._config.proxy_rotator.get_proxy()
@@ -603,6 +970,9 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
                     if params.page_setup:
                         try:
                             await params.page_setup(page)
+                        except GuardStepAborted:
+                            # The guard refused this step; fail closed without navigating
+                            raise
                         except Exception as e:  # pragma: no cover
                             log.error(f"Error executing page_setup: {e}")
 
@@ -646,7 +1016,7 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
 
                     except Exception as e:
                         page_info.mark_error()
-                        if attempt < self._config.retries - 1:
+                        if attempt < attempts - 1:
                             if is_proxy_error(e):
                                 log.warning(
                                     f"Proxy '{proxy}' failed (attempt {attempt + 1}) | Retrying in {self._config.retry_delay}s..."
@@ -657,7 +1027,7 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
                                 )
                             await asyncio_sleep(self._config.retry_delay)
                         else:
-                            log.error(f"Failed after {self._config.retries} attempts: {e}")
+                            log.error(f"Failed after {attempts} attempts: {e}")
                             raise
                 finally:
                     page.remove_listener("response", handler)
